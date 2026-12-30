@@ -37,6 +37,9 @@ video-indexer/config.local.json
 plans/*.local.yaml
 plans/*.local.yml
 plans/*.local.json
+plans/*.local.*
+plans/*.bak
+plans/**/*.bak
 **/video-timelines/
 *.fcpxml
 *.en.srt

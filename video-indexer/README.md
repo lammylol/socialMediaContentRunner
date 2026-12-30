@@ -13,6 +13,7 @@ bash install_nightly.sh "/path/to/clips"
 python3 index_videos.py --status
 python3 index_videos.py --sync-only
 python3 index_videos.py --backfill-segments
+python3 index_videos.py --rebuild-md
 python3 make_timelines.py --plan ../plans/example.yaml --all
 ```
 
