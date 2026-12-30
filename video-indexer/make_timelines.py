@@ -23,7 +23,9 @@ import sys
 
 from edit_plan import PlanError, find_video, load_plan_file, slugify_title
 from fcpxml_export import (
+    apply_timeline_timing,
     build_fcpxml,
+    choose_timeline_rate,
     probe_media,
     validate_fcpxml_structure,
 )
@@ -178,6 +180,13 @@ def build_video_timeline(
             "has_audio": media.get("has_audio", True) if path else True,
             "has_video": media.get("has_video", True) if path else True,
             "media_ok": bool(path),
+            "fps": media.get("fps"),
+            "fps_num": media.get("fps_num"),
+            "fps_den": media.get("fps_den"),
+            "rate": media.get("rate"),
+            "timecode": media.get("timecode"),
+            "tc_frames": media.get("tc_frames") or 0,
+            "tc_drop": bool(media.get("tc_drop")),
             "timeline_start": timeline_cursor,
             "segments": list((rec or {}).get("segments") or []),
             "transcript": (rec or {}).get("transcript") or "",
@@ -185,7 +194,13 @@ def build_video_timeline(
         timeline_cursor += max(0.0, item["out"] - item["in"])
         resolved.append(item)
 
-    total_duration = timeline_cursor
+    # Quantize placements onto the timeline frame grid before SRT + FCPXML so
+    # subtitle cues and asset-clip offsets share the same boundaries.
+    tl_rate = choose_timeline_rate(resolved)
+    apply_timeline_timing(resolved, tl_rate)
+    total_duration = sum(float(c.get("timeline_duration") or 0.0) for c in resolved)
+    if total_duration <= 0:
+        total_duration = timeline_cursor
 
     # English SRT: plan captions.en, else whisper segments on the timeline.
     captions = video.get("captions") or {}
@@ -202,7 +217,9 @@ def build_video_timeline(
                 text = (item.get("transcript") or "").strip()
                 if not text:
                     continue
-                dur = max(0.5, item["out"] - item["in"])
+                dur = float(item.get("timeline_duration") or 0.0)
+                if dur <= 0:
+                    dur = max(0.5, item["out"] - item["in"])
                 fallback.append({
                     "start": item["timeline_start"],
                     "end": item["timeline_start"] + dur,
@@ -237,6 +254,7 @@ def build_video_timeline(
         project_name=video["title"],
         aspect=video["aspect"],
         clips=resolved,
+        timeline_rate=tl_rate,
     )
     struct_problems = validate_fcpxml_structure(fcpxml)
     for p in struct_problems:

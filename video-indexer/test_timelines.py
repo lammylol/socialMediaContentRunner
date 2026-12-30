@@ -15,9 +15,16 @@ sys.path.insert(0, str(HERE))
 
 from edit_plan import PlanError, load_plan_file, normalize_plan, slugify_title  # noqa: E402
 from fcpxml_export import (  # noqa: E402
+    MediaRate,
+    apply_timeline_timing,
     build_fcpxml,
+    choose_timeline_rate,
     file_url,
+    frames_to_fcpxml_time,
+    media_info_from_ffprobe,
     parse_fcpxml_time,
+    parse_timecode,
+    probe_media,
     seconds_to_fcpxml,
     validate_fcpxml_structure,
 )
@@ -171,12 +178,40 @@ class TestRoughTrim(unittest.TestCase):
         self.assertAlmostEqual(seg["start"], 2.0)
 
 
+# Synthetic ffprobe payload matching DJI-style 29.97 DF camera MP4s.
+FAKE_FFPROBE_DJI_2997 = {
+    "streams": [
+        {
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30000/1001",
+            "avg_frame_rate": "30000/1001",
+            "tags": {"timecode": "04:04:44;12"},
+        },
+        {
+            "codec_type": "data",
+            "codec_tag_string": "tmcd",
+            "tags": {"timecode": "04:04:44;12"},
+        },
+        {"codec_type": "audio", "sample_rate": "48000"},
+    ],
+    "format": {
+        "duration": "104.604000",
+        "tags": {"timecode": "04:04:44;12"},
+    },
+}
+
+
 class TestFCPXML(unittest.TestCase):
     def test_rational_times(self):
         self.assertEqual(seconds_to_fcpxml(0), "0s")
-        self.assertEqual(seconds_to_fcpxml(1.0, fps=30), "30/30s")
+        self.assertEqual(seconds_to_fcpxml(1.0, fps=30), "1s")
         self.assertAlmostEqual(parse_fcpxml_time("30/30s"), 1.0)
         self.assertAlmostEqual(parse_fcpxml_time("5s"), 5.0)
+        rate = MediaRate(30000, 1001)
+        self.assertEqual(rate.frame_duration_attr(), "1001/30000s")
+        self.assertEqual(frames_to_fcpxml_time(1, rate), "1001/30000s")
 
     def test_file_url_encodes_spaces(self):
         url = file_url("/path/to/my clips/a file.mp4")
@@ -184,6 +219,10 @@ class TestFCPXML(unittest.TestCase):
         self.assertIn("my%20clips", url)
         self.assertIn("a%20file.mp4", url)
         self.assertNotRegex(url, r"/Users/")
+        # Spaces in intermediate segments stay percent-encoded for Resolve file:// URLs.
+        spaced = file_url("/path/to/Media Drive/clips/a.mp4")
+        self.assertIn("Media%20Drive", spaced)
+        self.assertNotIn("Media Drive", spaced)
 
     def test_build_and_validate_order(self):
         clips = [
@@ -224,6 +263,12 @@ class TestFCPXML(unittest.TestCase):
         fmt = root.find("./resources/format")
         self.assertEqual(fmt.get("width"), "1080")
         self.assertEqual(fmt.get("height"), "1920")
+        # Default unprobed clips stay at 30 fps.
+        self.assertEqual(fmt.get("frameDuration"), "1/30s")
+        assets = list(root.findall("./resources/asset"))
+        for asset in assets:
+            self.assertIsNone(asset.get("src"))
+            self.assertIsNotNone(asset.find("media-rep"))
         spine = root.find("./library/event/project/sequence/spine")
         asset_clips = list(spine.findall("asset-clip"))
         self.assertEqual(len(asset_clips), 2)
@@ -233,6 +278,127 @@ class TestFCPXML(unittest.TestCase):
         self.assertAlmostEqual(parse_fcpxml_time(asset_clips[1].get("offset")), 3.0)
         self.assertAlmostEqual(parse_fcpxml_time(asset_clips[1].get("start")), 1.5)
         self.assertAlmostEqual(parse_fcpxml_time(asset_clips[1].get("duration")), 6.5)
+
+    def test_drop_frame_timecode_and_2997_rate(self):
+        rate = MediaRate(30000, 1001)
+        frames, drop = parse_timecode("04:04:44;12", rate)
+        self.assertTrue(drop)
+        # SMPTE DF: nominal - 2*(minutes - minutes/10)
+        nominal = ((4 * 3600) + (4 * 60) + 44) * 30 + 12
+        skipped = 2 * ((4 * 60 + 4) - (4 * 60 + 4) // 10)
+        self.assertEqual(frames, nominal - skipped)
+
+        info = media_info_from_ffprobe(FAKE_FFPROBE_DJI_2997)
+        self.assertEqual(info["fps_num"], 30000)
+        self.assertEqual(info["fps_den"], 1001)
+        self.assertEqual(info["timecode"], "04:04:44;12")
+        self.assertTrue(info["tc_drop"])
+        self.assertEqual(info["tc_frames"], frames)
+
+        # probe_media accepts injected JSON (no real media file).
+        probed = probe_media("/path/to/clips/DJI_0001.mp4", _ffprobe_json=FAKE_FFPROBE_DJI_2997)
+        self.assertEqual(probed["tc_frames"], frames)
+
+        clips = [
+            {
+                "filename": "DJI_0001.mp4",
+                "path": "/path/to/clips/DJI_0001.mp4",
+                "in": 1.0,
+                "out": 4.0,
+                "duration": 104.604,
+                "width": 1920,
+                "height": 1080,
+                "has_audio": True,
+                "has_video": True,
+                "fps_num": 30000,
+                "fps_den": 1001,
+                "timecode": "04:04:44;12",
+                "tc_frames": frames,
+                "tc_drop": True,
+            },
+            {
+                "filename": "DJI_0002.mp4",
+                "path": "/path/to/clips/DJI_0002.mp4",
+                "in": 0.0,
+                "out": 2.002,  # exactly 60 frames at 29.97
+                "duration": 20.0,
+                "width": 1920,
+                "height": 1080,
+                "has_audio": True,
+                "has_video": True,
+                "fps_num": 30000,
+                "fps_den": 1001,
+                "timecode": "04:10:00;00",
+                "tc_frames": parse_timecode("04:10:00;00", rate)[0],
+                "tc_drop": True,
+            },
+        ]
+        xml_text = build_fcpxml(
+            project_name="DJI Assembly",
+            aspect="16:9",
+            clips=clips,
+        )
+        problems = validate_fcpxml_structure(xml_text)
+        self.assertEqual(problems, [], msg=problems)
+
+        stripped = "\n".join(
+            ln for ln in xml_text.splitlines() if not ln.strip().startswith("<!DOCTYPE")
+        )
+        root = ET.fromstring(stripped)
+        fmt = root.find("./resources/format")
+        self.assertEqual(fmt.get("frameDuration"), "1001/30000s")
+        sequence = root.find("./library/event/project/sequence")
+        self.assertEqual(sequence.get("tcFormat"), "DF")
+
+        assets = list(root.findall("./resources/asset"))
+        self.assertEqual(len(assets), 2)
+        self.assertIsNone(assets[0].get("src"))
+        self.assertEqual(
+            assets[0].get("start"),
+            frames_to_fcpxml_time(frames, rate),
+        )
+        media_rep = assets[0].find("media-rep")
+        self.assertEqual(media_rep.get("kind"), "original-media")
+        self.assertTrue(media_rep.get("src", "").startswith("file://"))
+
+        spine = list(root.find("./library/event/project/sequence/spine").findall("asset-clip"))
+        # asset-clip start = asset TC + in-point (1s ≈ 30 frames at 29.97).
+        in_frames = 30  # round(1.0 * 30000/1001)
+        expected_start = frames_to_fcpxml_time(frames + in_frames, rate)
+        self.assertEqual(spine[0].get("start"), expected_start)
+        self.assertEqual(spine[0].get("tcFormat"), "DF")
+        # Second clip offset equals first duration — no gap/overlap.
+        self.assertEqual(spine[1].get("offset"), spine[0].get("duration"))
+
+    def test_no_one_frame_gap_from_float_rounding(self):
+        # Values that used to drift when offset/duration were rounded independently.
+        clips = [
+            {
+                "filename": f"CLIP_{i}.mp4",
+                "path": f"/path/to/clips/CLIP_{i}.mp4",
+                "in": 0.0,
+                "out": 1.0 / 3.0,  # 10 frames at 30fps after round? 0.333…→10
+                "duration": 10.0,
+                "has_audio": True,
+                "has_video": True,
+                "fps_num": 30,
+                "fps_den": 1,
+            }
+            for i in range(6)
+        ]
+        rate = choose_timeline_rate(clips)
+        apply_timeline_timing(clips, rate)
+        xml_text = build_fcpxml(project_name="Gap Check", aspect="16:9", clips=clips)
+        self.assertEqual(validate_fcpxml_structure(xml_text), [])
+        stripped = "\n".join(
+            ln for ln in xml_text.splitlines() if not ln.strip().startswith("<!DOCTYPE")
+        )
+        root = ET.fromstring(stripped)
+        spine = list(root.find("./library/event/project/sequence/spine").findall("asset-clip"))
+        cursor = 0.0
+        for clip in spine:
+            self.assertAlmostEqual(parse_fcpxml_time(clip.get("offset")), cursor, places=6)
+            cursor += parse_fcpxml_time(clip.get("duration"))
 
     def test_example_plan_generates_valid_fcpxml(self):
         plan = load_plan_file(str(EXAMPLE_PLAN))
