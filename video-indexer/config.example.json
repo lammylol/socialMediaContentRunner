@@ -2,6 +2,7 @@
   "video_dir": "",
   "output_dir": "",
   "mirror_dir": "",
+  "timelines_dir": "",
   "notification_title": "Video indexer",
   "content_description": "a video clip",
   "whisper_language": null,

@@ -46,6 +46,7 @@ PRIVATE_NAMES = {
 PRIVATE_SUFFIXES = {
     ".sqlite", ".sqlite3", ".db", ".mov", ".mp4", ".m4v", ".avi", ".mkv",
     ".wav", ".mp3", ".m4a", ".pem", ".key", ".p12", ".log",
+    ".fcpxml",
 }
 
 
@@ -72,6 +73,38 @@ def looks_like_drive_id(token):
         and any(c.islower() for c in token)
         and any(c.isdigit() for c in token)
     )
+
+
+def strip_commit_signatures(content):
+    """Remove gpgsig / mergetag armor from git commit objects before scanning.
+
+    Base64 signature payloads often match Drive-id-like tokens and are not
+    personal data. Line numbers in findings stay aligned with the raw object
+    because removed lines are replaced with blanks.
+    """
+    if isinstance(content, bytes):
+        text = content.decode("utf-8", errors="replace")
+        as_bytes = True
+    else:
+        text = content
+        as_bytes = False
+    lines = text.splitlines(keepends=True)
+    out = []
+    skipping = False
+    for line in lines:
+        if not skipping and re.match(r"^(gpgsig|mergetag) ", line):
+            skipping = True
+            out.append("\n" if line.endswith("\n") else "")
+            continue
+        if skipping:
+            # Signature block ends at a line that is not a leading-space continuation.
+            if line.startswith(" "):
+                out.append("\n" if line.endswith("\n") else "")
+                continue
+            skipping = False
+        out.append(line)
+    result = "".join(out)
+    return result.encode("utf-8") if as_bytes else result
 
 
 class Scanner:
@@ -117,11 +150,14 @@ class Scanner:
         if (
             low in PRIVATE_NAMES
             or low.endswith(".local.json")
+            or low.endswith(".local.yaml")
+            or low.endswith(".local.yml")
             or low == ".env"
             or (low.startswith(".env.") and low != ".env.example")
             or p.suffix.lower() in PRIVATE_SUFFIXES
             or re.search(r"\.sqlite(?:3)?-(?:journal|wal|shm)$", low)
             or "video-index" in p.parts[:-1]
+            or "video-timelines" in p.parts[:-1]
         ):
             self.add(where, 0, "private file, media, or generated output")
 
@@ -230,7 +266,10 @@ def main():
         seen = {}
         for commit in commits:
             short = commit[:8]
-            scanner.text(f"commit {short} (metadata)", git("cat-file", "commit", commit))
+            scanner.text(
+                f"commit {short} (metadata)",
+                strip_commit_signatures(git("cat-file", "commit", commit)),
+            )
             for rec in git("ls-tree", "-r", "-z", commit).split(b"\0"):
                 if not rec:
                     continue

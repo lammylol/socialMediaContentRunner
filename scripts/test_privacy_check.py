@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from privacy_check import Scanner  # noqa: E402
+from privacy_check import Scanner, strip_commit_signatures  # noqa: E402
 
 
 class TestPrivacy(unittest.TestCase):
@@ -51,6 +51,35 @@ class TestPrivacy(unittest.TestCase):
         ]:
             with self.subTest(sample=sample):
                 self.assertFalse(self.found(sample))
+
+    def test_private_plan_and_timeline_filenames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Scanner(tmp)
+            s.filename("plans/trip.local.yaml", "trip.local.yaml")
+            s.filename("out/video-timelines/Reel/x.fcpxml", "x.fcpxml")
+            rules = {rule for _where, _line, rule in s.findings}
+            self.assertIn("private file, media, or generated output", rules)
+
+    def test_strips_gpgsig_false_positives(self):
+        # Synthetic armor containing a Drive-id-shaped token in the signature only.
+        fake_id = "1" + "AbCdEfGhIj" + "0123456789" + "KlMnOpQrStUvWx"
+        raw = (
+            "tree deadbeef\n"
+            "author Test <test@example.com> 1 +0000\n"
+            "committer Test <test@example.com> 1 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n"
+            f" {fake_id}\n"
+            " -----END PGP SIGNATURE-----\n"
+            "\n"
+            "Safe commit message\n"
+        )
+        cleaned = strip_commit_signatures(raw)
+        self.assertNotIn(fake_id, cleaned)
+        self.assertIn("Safe commit message", cleaned)
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Scanner(tmp)
+            s.text("commit meta", cleaned)
+            self.assertFalse(s.findings)
 
     def test_hooks_and_history(self):
         with tempfile.TemporaryDirectory() as tmp:

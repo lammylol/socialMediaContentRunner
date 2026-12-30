@@ -64,6 +64,7 @@ Priority is: command-line arguments, then environment variables, then `video-ind
 | `video_dir` | Folder containing clips | Pass a folder on the command line |
 | `output_dir` | Where to store the index, logs, and processing history | `~/Movies/video-index` |
 | `mirror_dir` | Existing folder to receive copies of the index | Mirroring disabled |
+| `timelines_dir` | Where to write Resolve FCPXML / SRT exports | `~/Movies/video-timelines` |
 | `notification_title` | Title of macOS notifications | Video indexer |
 | `content_description` | Phrase describing the clip in the summary prompt | a video clip |
 | `whisper_language` | Transcription language code, such as `en` | Automatic detection |
@@ -219,12 +220,77 @@ rm ~/Movies/video-index/processed.sqlite
 - If Ollama isn't up, the indexer tries `open -a Ollama` (then `ollama serve`), waits ~20s, and falls back to transcribe-only if it still can't connect.
 - **iPhone spatial audio (APAC):** newer iPhone `.mov` files often put undecodable APAC as the default audio stream, with AAC stereo beside it. The indexer maps the first decodable audio stream for Whisper; if none exist it warns `no decodable audio` and still indexes frames/vision.
 
+## Resolve timelines
+
+Turn an edit plan plus `video_index.jsonl` into DaVinci Resolve Free–ready timelines. Resolve cannot be driven by outside scripts, so you import each FCPXML by hand.
+
+### 1. Write a plan
+
+See [`plans/example.yaml`](plans/example.yaml) and [`plans/README.md`](plans/README.md). Copy to a gitignored personal file:
+
+```bash
+cp plans/example.yaml plans/my-project.local.yaml
+# edit titles + clip filenames (basenames from your index)
+```
+
+Each video has a title, `type` (`reel` / `long`), `aspect` (`9:16` / `16:9`), optional `target_length`, and an ordered `clips` list. Per clip you can set explicit `in` / `out` seconds, a `moment` hint (matched against timed transcript segments or frame notes), and free-form `notes`.
+
+### 2. Prefer timed whisper segments
+
+New index runs store `segments` (`start` / `end` / `text`) beside the plain `transcript`. For clips indexed before that, backfill without redoing vision:
+
+```bash
+"$PY" video-indexer/index_videos.py --backfill-segments
+# optional: --limit 20   or   --force  (re-transcribe even when segments exist)
+```
+
+### 3. Generate timelines
+
+```bash
+"$PY" video-indexer/make_timelines.py --plan plans/my-project.local.yaml --all
+"$PY" video-indexer/make_timelines.py --plan plans/my-project.local.yaml --video "Harbor Morning Reel"
+```
+
+Useful flags: `--dry-run`, `--bin` (symlink folder of sources), `--preview` (low-res ffmpeg MP4), `--translate ko` (optional Korean SRT via local Ollama; off by default), `--timelines-dir`, `--index`.
+
+Output (default `~/Movies/video-timelines/<slug>/`):
+
+| File | Purpose |
+| --- | --- |
+| `<slug>.fcpxml` | Timeline for Resolve |
+| `<slug>.en.srt` | English subtitles timed to the timeline |
+| `<slug>.ko.srt` | Korean subtitles when planned or `--translate ko` |
+| `<slug>.meta.json` | Trim methods + warnings |
+| `media/` | Optional source symlinks (`--bin`) |
+| `preview.mp4` | Optional rough check render (`--preview`) |
+
+YAML plans need PyYAML (`pip install pyyaml`; `setup.sh` installs it). JSON plans work with the standard library only.
+
+### 4. Import in DaVinci Resolve Free
+
+1. Open Resolve and create or open a project.
+2. **File → Import → Timeline…** (macOS: ⌘⇧I). Pick the `.fcpxml`.
+3. In the Load XML dialog, keep **Automatically set project settings** and **Automatically import source clips into media pool** enabled.
+4. Click OK. The timeline appears in the Media Pool / Edit page.
+
+**Relink if clips are red:** select them in the Media Pool → right-click → **Clip Operations → Relink Selected Clips…** → choose the folder that holds the footage. Paths in the FCPXML are absolute `file://` URLs from the machine that generated the file.
+
+### Limits and caveats
+
+- FCPXML **1.9** with `<media-rep kind="original-media">` — works with Resolve 18/19/20 Free in practice; newer Final Cut–only versions are avoided on purpose.
+- Timeline size follows aspect (`1080×1920` or `1920×1080` at 30 fps). Mixed frame rates / HEVC / multi-audio iPhone clips still depend on Resolve’s decoders; the exporter does not transcode sources.
+- Rough trims are starting points. Missing clips (unplugged drive) and unknown filenames produce warnings and still write a timeline you can relink; they do not crash the command.
+- Subtitles are sidecars (`.srt`), not burned into the FCPXML. Attach them in Resolve if you want them on the timeline.
+- Apple’s public FCPXML DTD URL was not available for automated validation here; tests check well-formed XML, rational times, clip order, and offsets instead.
+
 ## Tests
 
 ```bash
+python3 -m pip install pyyaml   # needed for YAML plan tests
 python3 video-indexer/test_audio_stream.py
 python3 video-indexer/test_mirror.py
 python3 video-indexer/test_local_settings.py
+python3 video-indexer/test_timelines.py
 python3 scripts/test_privacy_check.py
 python3 scripts/privacy_check.py
 ```

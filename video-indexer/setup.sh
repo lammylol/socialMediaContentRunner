@@ -98,11 +98,13 @@ if [ -z "$PY" ]; then
     echo "    Creating a Python environment at $VENV"
     "$BASE" -m venv "$VENV" || { warn "Could not create venv."; exit 1; }
   fi
-  echo "    Installing mlx-whisper and requests..."
+  echo "    Installing mlx-whisper, requests, and pyyaml..."
   "$VENV/bin/python" -m pip install --quiet --upgrade pip
-  "$VENV/bin/python" -m pip install --quiet mlx-whisper requests || { warn "pip install failed."; exit 1; }
+  "$VENV/bin/python" -m pip install --quiet mlx-whisper requests pyyaml || { warn "pip install failed."; exit 1; }
   PY="$VENV/bin/python"
 fi
+# Ensure plan YAML support even when mlx-whisper came from an existing Python.
+"$PY" -m pip install --quiet pyyaml >/dev/null 2>&1 || warn "Could not install PyYAML (YAML edit plans need it; JSON plans still work)."
 "$PY" -c "import mlx_whisper" >/dev/null 2>&1 || { warn "mlx_whisper still not importable with $PY"; exit 1; }
 echo "$PY" > "$OUT_DIR/python_path.txt"
 echo "    Using Python: $PY"

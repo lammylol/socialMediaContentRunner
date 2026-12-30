@@ -33,6 +33,15 @@ python_path.txt
 video-indexer/config.local.json
 **/config.local.json
 
+# Personal edit plans and generated Resolve timelines
+plans/*.local.yaml
+plans/*.local.yml
+plans/*.local.json
+**/video-timelines/
+*.fcpxml
+*.en.srt
+*.ko.srt
+
 # OS / editor
 .DS_Store
 Thumbs.db
