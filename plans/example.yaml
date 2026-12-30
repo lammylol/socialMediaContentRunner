@@ -1,0 +1,46 @@
+# Example edit plan — fake data only. Copy to plans/my-video.local.yaml
+# (gitignored) and fill in your real titles and clip filenames.
+#
+# Usage:
+#   python3 video-indexer/make_timelines.py --plan plans/example.yaml --all
+#   python3 video-indexer/make_timelines.py --plan plans/example.yaml --video "Harbor Morning Reel"
+
+version: 1
+
+# Optional defaults applied to every video unless overridden.
+defaults:
+  handle_sec: 1.0
+  aspect: "9:16"
+
+videos:
+  - title: "Harbor Morning Reel"
+    type: reel
+    aspect: "9:16"
+    target_length: 40
+    # Optional full-video captions (used for .srt). Prefer per-clip notes for rough cuts.
+    captions:
+      en: |
+        Soft light on the water.
+        A short walk along the pier.
+    clips:
+      - filename: "CLIP_A_harbor.mp4"
+        moment: "waves against the pier"
+        notes: "Open on water"
+      - filename: "CLIP_B_walk.mp4"
+        in: 1.5
+        out: 8.0
+        notes: "Walking shot — explicit trim"
+      - filename: "CLIP_C_hello.mp4"
+        moment: "saying good morning"
+        notes: "Talking head"
+
+  - title: "Weekend Market Long Cut"
+    type: long
+    aspect: "16:9"
+    target_length: 90
+    clips:
+      - filename: "CLIP_D_market.mp4"
+        moment: "fruit stall"
+      - filename: "CLIP_E_crowd.mp4"
+        # No in/out or moment — uses target length / whole clip with handles
+        notes: "B-roll of the square"

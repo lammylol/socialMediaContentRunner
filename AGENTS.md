@@ -26,14 +26,15 @@ Agent and research work may optionally refer to the loop conventions in **[my-ai
 ## Layout
 
 ```text
-video-indexer/     local clip indexer (mlx_whisper + Ollama + ffmpeg)
+video-indexer/     local clip indexer + Resolve timeline export
+plans/             example edit plans (personal plans: *.local.yaml, gitignored)
 AGENTS.md          this file
 README.md          setup and run instructions
 ```
 
 ## Safety
 
-- Never commit transcripts, frame dumps, SQLite logs, clip files, or `config.local.json` (machine-local paths).
+- Never commit transcripts, frame dumps, SQLite logs, clip files, `config.local.json`, personal edit plans (`plans/*.local.yaml`), or generated FCPXML/SRT timelines.
 - This project must remain reusable for anyone who clones it. Keep personal settings in gitignored local configuration, and keep private notes outside this repository.
 - Run `python3 scripts/privacy_check.py` before committing or pushing. Do not bypass the privacy hooks.
 - Placeholders stay placeholders until filled in locally.

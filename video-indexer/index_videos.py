@@ -255,13 +255,40 @@ def extract_audio_wav(path, audio_stream, out_wav):
 
 
 # ----------------------------------------------------------- transcribe -----
+def normalize_whisper_segments(raw_segments):
+    """
+    Keep timed segments for rough trimming / subtitles.
+    Drops silence/hallucination segments Whisper marks as low confidence.
+    Each kept item: {start, end, text}.
+    """
+    kept = []
+    for s in raw_segments or []:
+        nsp = s.get("no_speech_prob")
+        lp = s.get("avg_logprob")
+        if nsp is not None and lp is not None and nsp > 0.6 and lp < -1.0:
+            continue
+        txt = (s.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            start = float(s.get("start", 0.0))
+            end = float(s.get("end", start))
+        except (TypeError, ValueError):
+            continue
+        if end < start:
+            end = start
+        kept.append({"start": round(start, 3), "end": round(end, 3), "text": txt})
+    return kept
+
+
 def transcribe(path, audio_stream):
     """
     Transcribe using a decodable audio stream.
     audio_stream: {"index", "codec"} from pick_decodable_audio_stream, or None.
+    Returns text, language, note, and timed segments (list of {start, end, text}).
     """
     if not audio_stream:
-        return {"text": "", "language": None, "note": "no decodable audio"}
+        return {"text": "", "language": None, "note": "no decodable audio", "segments": []}
     import mlx_whisper  # lazy: only needed for real runs
     kwargs = {"path_or_hf_repo": WHISPER_MODEL, "verbose": None}
     if WHISPER_LANGUAGE:
@@ -272,23 +299,19 @@ def transcribe(path, audio_stream):
             extract_audio_wav(path, audio_stream, wav)
         except RuntimeError as e:
             log.warning("    %s", e)
-            return {"text": "", "language": None, "note": "no decodable audio"}
+            return {"text": "", "language": None, "note": "no decodable audio", "segments": []}
         log.info("    audio stream 0:%s (%s) -> wav for whisper",
                  audio_stream["index"], audio_stream.get("codec") or "?")
         res = mlx_whisper.transcribe(wav, **kwargs)
-    segments = res.get("segments") or []
-    # Drop segments Whisper itself thinks are silence / no speech (common hallucinations)
-    kept = []
-    for s in segments:
-        nsp = s.get("no_speech_prob")
-        lp = s.get("avg_logprob")
-        if nsp is not None and lp is not None and nsp > 0.6 and lp < -1.0:
-            continue
-        txt = (s.get("text") or "").strip()
-        if txt:
-            kept.append(txt)
-    text = " ".join(kept).strip() if segments else (res.get("text") or "").strip()
-    return {"text": text, "language": res.get("language"), "note": "" if text else "no speech detected"}
+    raw_segments = res.get("segments") or []
+    kept = normalize_whisper_segments(raw_segments)
+    text = " ".join(s["text"] for s in kept).strip() if kept else (res.get("text") or "").strip()
+    return {
+        "text": text,
+        "language": res.get("language"),
+        "note": "" if text else "no speech detected",
+        "segments": kept,
+    }
 
 
 # --------------------------------------------------------------- frames -----
@@ -493,11 +516,145 @@ def append_outputs(output_dir, rec):
     tr = rec.get("transcript") or ""
     lang = f" ({rec['language']})" if rec.get("language") and tr else ""
     lines.append(f"- **Transcript{lang}:** {md_escape(tr) if tr else '(no speech)'}")
+    segs = rec.get("segments") or []
+    if segs:
+        lines.append(f"- **Segments:** {len(segs)} timed whisper segment(s)")
     if rec.get("warnings"):
         lines.append(f"- **Warnings:** {'; '.join(rec['warnings'])}")
     lines.append("")
     with open(md, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def load_jsonl_records(jsonl_path):
+    """Load video_index.jsonl into a list of dicts (skips bad lines)."""
+    rows = []
+    if not os.path.isfile(jsonl_path):
+        return rows
+    with open(jsonl_path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                log.warning("Skipping bad JSONL line %s: %s", lineno, e)
+    return rows
+
+
+def rewrite_jsonl(jsonl_path, rows):
+    """Atomically rewrite video_index.jsonl from a list of records."""
+    dstdir = os.path.dirname(jsonl_path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix="vidx_jsonl_", suffix=".tmp", dir=dstdir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for rec in rows:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, jsonl_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def needs_segment_backfill(rec):
+    """True when a record has no usable timed segments field."""
+    segs = rec.get("segments")
+    if segs is None:
+        return True
+    if not isinstance(segs, list):
+        return True
+    return len(segs) == 0 and bool((rec.get("transcript") or "").strip())
+
+
+def backfill_segments(output_dir, limit=None, force=False):
+    """
+    Re-transcribe clips that lack timed whisper segments, without redoing vision.
+    Updates video_index.jsonl in place (latest row per filename gets segments;
+    older duplicate rows for the same path/size/mtime are also patched when matched).
+    """
+    jsonl_path = os.path.join(output_dir, "video_index.jsonl")
+    rows = load_jsonl_records(jsonl_path)
+    if not rows:
+        log.info("No index rows in %s", jsonl_path)
+        return 0
+
+    # Prefer the latest row per filename for deciding what to process.
+    latest_by_name = {}
+    for i, rec in enumerate(rows):
+        name = rec.get("filename") or os.path.basename(rec.get("path") or "")
+        if name:
+            latest_by_name[name] = i
+
+    targets = []
+    for name, idx_row in latest_by_name.items():
+        rec = rows[idx_row]
+        if force or needs_segment_backfill(rec):
+            targets.append((name, idx_row, rec))
+    targets.sort(key=lambda t: t[0])
+    if limit is not None:
+        targets = targets[: max(0, int(limit))]
+
+    if not targets:
+        log.info("All indexed clips already have segments (nothing to backfill).")
+        return 0
+
+    log.info("Backfilling segments for %d clip(s)…", len(targets))
+    updated = 0
+    failed = 0
+    for name, _idx_row, rec in targets:
+        path = rec.get("path")
+        if not path or not os.path.isfile(path):
+            log.warning("  skip %s — media missing (%s)", name, path or "no path")
+            failed += 1
+            continue
+        try:
+            info = probe(path)
+            tr = transcribe(path, info.get("audio_stream"))
+        except Exception as e:
+            log.warning("  fail %s — %s", name, e)
+            failed += 1
+            continue
+        segs = tr.get("segments") or []
+        text = tr.get("text") or ""
+        lang = tr.get("language")
+        # Patch every row with the same filename (keeps duplicates consistent).
+        for row in rows:
+            rname = row.get("filename") or os.path.basename(row.get("path") or "")
+            if rname != name:
+                continue
+            row["segments"] = segs
+            if text:
+                row["transcript"] = text
+            if lang:
+                row["language"] = lang
+            row["segments_backfilled_at"] = dt.datetime.now().isoformat(timespec="seconds")
+            warns = list(row.get("warnings") or [])
+            note = tr.get("note") or ""
+            if note and note not in warns:
+                warns.append(note)
+            row["warnings"] = warns
+        updated += 1
+        log.info("  %s — %d segment(s)", name, len(segs))
+
+    if updated:
+        rewrite_jsonl(jsonl_path, rows)
+        log.info("Wrote updated index: %s (%d updated, %d failed)", jsonl_path, updated, failed)
+        # Refresh mirror if configured (best-effort).
+        try:
+            mirror_dir = resolve_mirror_dir()
+            if mirror_dir:
+                mirror_index_files(output_dir, mirror_dir)
+        except Exception as e:
+            log.warning("Mirror after backfill failed: %s", e)
+    else:
+        log.info("No rows updated (%d failed)", failed)
+    return 0 if failed == 0 else 1
 
 
 # ----------------------------------------------------------------- main -----
@@ -506,7 +663,7 @@ def process_clip(path, st, args, previously_indexed):
     info = probe(path)
     log.info("    duration %s, recorded %s", fmt_duration(info["duration"]), info["created"])
 
-    tr = {"text": "", "language": None, "note": ""}
+    tr = {"text": "", "language": None, "note": "", "segments": []}
     if args.skip_transcribe:
         tr["note"] = "transcription skipped"
     else:
@@ -545,6 +702,7 @@ def process_clip(path, st, args, previously_indexed):
         "tags": tags,
         "frame_notes": frame_notes,
         "transcript": tr["text"],
+        "segments": tr.get("segments") or [],
         "language": tr.get("language"),
         "vision": vision,
         "warnings": warnings,
@@ -962,11 +1120,28 @@ def main():
                     help="Do not mirror the index after the run")
     ap.add_argument("--sync-only", action="store_true",
                     help="Only mirror video_index.md/jsonl + status.txt, then exit")
+    ap.add_argument("--backfill-segments", action="store_true",
+                    help="Re-transcribe clips that lack timed whisper segments "
+                         "(no vision). Updates video_index.jsonl in place.")
     args = ap.parse_args()
 
     OUTPUT_DIR = os.path.expanduser(args.output or os.environ.get("OUTPUT_DIR") or OUTPUT_DIR)
     if args.status:
         return print_status(OUTPUT_DIR)
+
+    if args.backfill_segments:
+        handlers = [logging.StreamHandler(sys.stdout)]
+        if os.path.isdir(OUTPUT_DIR):
+            try:
+                handlers.append(logging.FileHandler(os.path.join(OUTPUT_DIR, "indexer.log"),
+                                                    encoding="utf-8"))
+            except OSError:
+                pass
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                            datefmt="%Y-%m-%d %H:%M:%S", handlers=handlers)
+        if args.whisper_model:
+            WHISPER_MODEL = args.whisper_model
+        return backfill_segments(OUTPUT_DIR, limit=args.limit, force=args.force)
 
     if args.sync_only:
         handlers = [logging.StreamHandler(sys.stdout)]
