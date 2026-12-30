@@ -115,7 +115,7 @@ Trigger the installed nightly job right now:
 launchctl kickstart -k gui/$(id -u)/org.local.videoindexer
 ```
 
-Useful flags: `--skip-vision`, `--allow-battery`, `--vision-model qwen2.5vl:7b`, `--force`, `--status`, `--sync-only`, `--no-mirror`, `--mirror-dir`.
+Useful flags: `--skip-vision`, `--allow-battery`, `--vision-model qwen2.5vl:7b`, `--force`, `--status`, `--sync-only`, `--rebuild-md`, `--no-mirror`, `--mirror-dir`.
 
 ### Auto-run every night
 
@@ -237,11 +237,19 @@ Each video has a title, `type` (`reel` / `long`), `aspect` (`9:16` / `16:9`), op
 
 ### 2. Prefer timed whisper segments
 
-New index runs store `segments` (`start` / `end` / `text`) beside the plain `transcript`. For clips indexed before that, backfill without redoing vision:
+New index runs store `segments` (`start` / `end` / `text`) beside the plain `transcript`. The readable `video_index.md` shows timestamped lines from those segments (for example `[0:12] we're moving`), falling back to the plain transcript when segments are missing. After each index run and after a segments backfill, the Markdown is regenerated from the JSONL before mirroring.
+
+For clips indexed before timed segments existed, backfill without redoing vision:
 
 ```bash
 "$PY" video-indexer/index_videos.py --backfill-segments
 # optional: --limit 20   or   --force  (re-transcribe even when segments exist)
+```
+
+Rebuild only the Markdown from an existing JSONL (seconds; no Whisper / vision), then mirror if configured:
+
+```bash
+"$PY" video-indexer/index_videos.py --rebuild-md
 ```
 
 ### 3. Generate timelines
@@ -291,6 +299,7 @@ Resolve matches FCPXML media by path **and** by source timecode / frame rate. Th
 python3 -m pip install pyyaml   # needed for YAML plan tests
 python3 video-indexer/test_audio_stream.py
 python3 video-indexer/test_mirror.py
+python3 video-indexer/test_index_md.py
 python3 video-indexer/test_local_settings.py
 python3 video-indexer/test_timelines.py
 python3 scripts/test_privacy_check.py
