@@ -27,9 +27,11 @@ Agent and research work may optionally refer to the loop conventions in **[my-ai
 
 ```text
 video-indexer/     local clip indexer + Resolve timeline export
+tools/             cutout + final-export subtitle helpers (external RVM / mlx-whisper)
 plans/             example edit plans (personal plans: *.local.yaml, gitignored)
 AGENTS.md          this file
 README.md          setup and run instructions
+THIRD_PARTY_NOTICES.md  external tools and licenses (nothing vendored)
 ```
 
 ## Safety

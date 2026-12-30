@@ -10,6 +10,8 @@
   "vision_model": "gemma3:4b",
   "text_model": "",
   "ollama_url": "http://localhost:11434",
+  "rvm_dir": "",
+  "whisper_bin": "",
   "frame_count": 5,
   "nightly_limit": 50,
   "nightly_hour": 2,

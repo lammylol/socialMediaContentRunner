@@ -35,10 +35,10 @@ jobs:
       - name: Run tests
         run: |
           python3 -m pip install --quiet pyyaml
-          python3 -m py_compile video-indexer/*.py scripts/*.py
-          for test in video-indexer/test_*.py scripts/test_*.py; do
+          python3 -m py_compile video-indexer/*.py scripts/*.py tools/*.py
+          for test in video-indexer/test_*.py scripts/test_*.py tools/test_*.py; do
             python3 "$test"
           done
-          for script in video-indexer/*.sh scripts/*.sh .githooks/*; do
+          for script in video-indexer/*.sh scripts/*.sh tools/*.sh .githooks/*; do
             bash -n "$script"
           done

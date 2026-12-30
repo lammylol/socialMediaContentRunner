@@ -173,6 +173,17 @@ def main():
             value = absolute(value)
     elif action == "vision":
         value = os.environ.get("VISION_MODEL") or d.get("vision_model") or "gemma3:4b"
+    elif action == "rvm":
+        value = os.environ.get("RVM_DIR") or d.get("rvm_dir") or "~/RobustVideoMatting"
+        value = absolute(value)
+    elif action == "whisper_bin":
+        value = os.environ.get("WHISPER_BIN") or d.get("whisper_bin") or ""
+        if value:
+            value = absolute(value)
+    elif action == "text_model":
+        value = os.environ.get("TEXT_MODEL") or d.get("text_model") or ""
+    elif action == "ollama_url":
+        value = os.environ.get("OLLAMA_URL") or d.get("ollama_url") or "http://localhost:11434"
     elif action == "limit":
         value = d.get("nightly_limit", 50)
     elif action == "hour":
