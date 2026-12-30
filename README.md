@@ -275,13 +275,15 @@ YAML plans need PyYAML (`pip install pyyaml`; `setup.sh` installs it). JSON plan
 
 **Relink if clips are red:** select them in the Media Pool → right-click → **Clip Operations → Relink Selected Clips…** → choose the folder that holds the footage. Paths in the FCPXML are absolute `file://` URLs from the machine that generated the file.
 
+Resolve matches FCPXML media by path **and** by source timecode / frame rate. The exporter probes each clip with ffprobe and writes per-asset `frameDuration` plus `asset`/`asset-clip` start times from the embedded timecode (including drop-frame 29.97). Declaring `start="0s"` or `1/30s` for camera MP4s that start at a non-zero TC is a common reason Resolve reports “clips were not yet found” even when the files exist.
+
 ### Limits and caveats
 
-- FCPXML **1.9** with `<media-rep kind="original-media">` — works with Resolve 18/19/20 Free in practice; newer Final Cut–only versions are avoided on purpose.
-- Timeline size follows aspect (`1080×1920` or `1920×1080` at 30 fps). Mixed frame rates / HEVC / multi-audio iPhone clips still depend on Resolve’s decoders; the exporter does not transcode sources.
+- FCPXML **1.9** with media referenced only via `<media-rep kind="original-media" src="file://…">` — works with Resolve 18/19/20 Free in practice; newer Final Cut–only versions are avoided on purpose.
+- Timeline size follows aspect (`1080×1920` or `1920×1080`). Sequence frame rate follows the sources (for example 29.97 / `1001/30000s` when clips are 29.97). Mixed rates keep a plurality timeline rate; HEVC / multi-audio iPhone clips still depend on Resolve’s decoders; the exporter does not transcode sources.
 - Rough trims are starting points. Missing clips (unplugged drive) and unknown filenames produce warnings and still write a timeline you can relink; they do not crash the command.
-- Subtitles are sidecars (`.srt`), not burned into the FCPXML. Attach them in Resolve if you want them on the timeline.
-- Apple’s public FCPXML DTD URL was not available for automated validation here; tests check well-formed XML, rational times, clip order, and offsets instead.
+- Subtitles are sidecars (`.srt`), not burned into the FCPXML. Cue times use the same frame-quantized timeline offsets as the FCPXML. Attach them in Resolve if you want them on the timeline.
+- Apple’s public FCPXML DTD URL was not available for automated validation here; tests check well-formed XML, rational times, clip order, offsets, probed 29.97 DF fixtures, and media-rep-only src.
 
 ## Tests
 
