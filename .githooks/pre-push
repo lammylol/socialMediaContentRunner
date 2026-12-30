@@ -1,0 +1,9 @@
+#!/bin/bash
+# Check every commit being pushed, including content removed by a later commit.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$local_sha" in
+    *[!0]*) python3 scripts/privacy_check.py --history --ref "$local_sha" ;;
+  esac
+done

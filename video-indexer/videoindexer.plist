@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Nightly video indexer template. Run bash install_nightly.sh to fill it in and install the job.
+  The installed copy is stored in ~/Library/LaunchAgents and must not be committed.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.local.videoindexer</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__SCRIPT__</string>
+        <string>__VIDEO_DIR__</string>
+        <string>--limit</string>
+        <string>__LIMIT__</string>
+        <string>--notify</string>
+__MIRROR_ARGV__
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>OUTPUT_DIR</key>
+        <string>__OUT_DIR__</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>__OUT_DIR__</string>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>2</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>StandardOutPath</key>
+    <string>__OUT_DIR__/launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__OUT_DIR__/launchd.log</string>
+</dict>
+</plist>

@@ -1,0 +1,67 @@
+# Local video index outputs (never commit personal clips/transcripts)
+video-index/
+**/video-index/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Temp frames / media scratch
+frames/
+**/frames/
+*_frames/
+.vidx_*/
+
+# Logs and lock files from local runs
+*.log
+.indexer.lock
+python_path.txt
+
+# Machine-local paths (mirror dir, etc.) — never commit
+video-indexer/config.local.json
+**/config.local.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local configuration and credentials
+*.local.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Source media and generated indexes
+video_index.md
+video_index.jsonl
+status.txt
+status.json
+*.mov
+*.mp4
+*.m4v
+*.avi
+*.mkv
+*.wav
+*.mp3
+*.m4a
+*.sqlite3
+*.db

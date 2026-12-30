@@ -1,0 +1,21 @@
+title = "Repository secret and privacy checks"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "google-drive-link"
+description = "Google Drive or Google Docs sharing link"
+regex = '''(?i)(?:drive|docs|drive\.usercontent)\.google\.com/[A-Za-z0-9_/?=&#.%+\-]+'''
+keywords = ["google.com"]
+
+[[rules]]
+id = "google-drive-account-path"
+description = "Local Google Drive account directory"
+regex = '''[G]oogleDrive-[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+'''
+keywords = ["googledrive-"]
+
+[rules.allowlist]
+description = "Placeholder Drive account"
+regexTarget = "match"
+regexes = ['''-[A-Za-z0-9._%+\-]+@example\.com$''']

@@ -1,0 +1,43 @@
+name: Privacy and tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Gitleaks
+        run: |
+          binary="$(bash scripts/install-gitleaks.sh "$RUNNER_TEMP/gitleaks")"
+          echo "GITLEAKS_BIN=$binary" >> "$GITHUB_ENV"
+
+      - name: Check current files
+        run: python3 scripts/privacy_check.py --tree
+
+      - name: Check full history
+        run: python3 scripts/privacy_check.py --history
+
+      - name: Run tests
+        run: |
+          python3 -m py_compile video-indexer/*.py scripts/*.py
+          for test in video-indexer/test_*.py scripts/test_*.py; do
+            python3 "$test"
+          done
+          for script in video-indexer/*.sh scripts/*.sh .githooks/*; do
+            bash -n "$script"
+          done

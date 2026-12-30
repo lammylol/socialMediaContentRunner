@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""
+Local video indexer for any collection of video clips.
+
+Walks a folder of clips, and for each NEW clip:
+  1. reads duration + creation date (ffprobe)
+  2. transcribes the audio (mlx_whisper, local, Korean/English auto-detect)
+  3. grabs a few small frames (ffmpeg) and asks a local Ollama vision model
+     for a one-line note on each
+  4. asks Ollama for a 1-2 sentence summary + tags
+Then appends the results to video_index.md and video_index.jsonl, and records
+the clip in processed.sqlite so it is skipped next time (unless it changed).
+
+Everything runs on your Mac. Nothing is uploaded anywhere.
+Only the Python standard library is needed, plus mlx_whisper (for transcription).
+
+Agent / research usage (aligned with lammylol/my-ai loop conventions):
+  - State: processed.sqlite + video_index.{md,jsonl} under OUTPUT_DIR
+  - Budget: --dry-run first, then --limit N for a smoke pass, then full run
+  - Verify: check the new MD/JSONL entries before claiming success
+  - Stop: Ctrl+C keeps progress; failed clips retry next run; lock prevents overlap
+  - Never commit OUTPUT_DIR (see repo .gitignore / AGENTS.md)
+"""
+
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+# ---------------------------------------------------------------- config ----
+# Folder with your clips. Leave "" and pass the folder on the command line,
+# or set the VIDEO_DIR environment variable.
+VIDEO_DIR = ""
+
+OUTPUT_DIR = os.path.expanduser("~/Movies/video-index")
+_previous_output = os.path.expanduser("~/Documents/SocialMedia/video-index")
+if os.path.isdir(_previous_output) and any(
+    os.path.exists(os.path.join(_previous_output, n))
+    for n in ("processed.sqlite", "python_path.txt", "video_index.jsonl")
+):
+    OUTPUT_DIR = _previous_output
+
+WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
+VISION_MODEL = "gemma3:4b"          # or "qwen2.5vl:7b" (needs more RAM)
+TEXT_MODEL = ""                     # "" = use the vision model for the summary too
+OLLAMA_URL = "http://localhost:11434"
+
+FRAME_COUNT = 5                     # frames per clip (4-6 is a good range)
+FRAME_WIDTH = 512                   # pixels
+WHISPER_LANGUAGE = None             # None = auto-detect (Korean/English). Or "ko" / "en".
+MIN_FILE_AGE_SEC = 60               # skip files modified in the last minute (still copying)
+VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
+DEFAULT_BATCH_LIMIT = 50            # nightly install uses this; omit --limit for uncapped manual runs
+STATUS_TXT = "status.txt"
+STATUS_JSON = "status.json"
+# Codecs ffmpeg commonly cannot decode (e.g. iPhone APAC spatial as default audio).
+UNDECODEABLE_AUDIO_CODECS = frozenset({"", "apac", "none", "unknown"})
+# -----------------------------------------------------------------------------
+
+log = logging.getLogger("video-indexer")
+
+
+def find_tool(name):
+    """Find ffmpeg/ffprobe even when launchd runs with a minimal PATH."""
+    p = shutil.which(name)
+    if p:
+        return p
+    for d in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        cand = os.path.join(d, name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def fmt_duration(sec):
+    if sec is None:
+        return "?"
+    sec = int(round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+# ------------------------------------------------------------- discovery ----
+def find_videos(root, output_dir):
+    out_real = os.path.realpath(output_dir)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        # don't descend into hidden folders or our own output folder
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and os.path.realpath(os.path.join(dirpath, d)) != out_real
+        ]
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            if os.path.splitext(fn)[1].lower() in VIDEO_EXTS:
+                found.append(os.path.join(dirpath, fn))
+    found.sort()
+    return found
+
+
+class ProcessedLog:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS processed (
+                   path TEXT NOT NULL,
+                   size INTEGER NOT NULL,
+                   mtime_ns INTEGER NOT NULL,
+                   status TEXT NOT NULL,
+                   processed_at TEXT NOT NULL,
+                   PRIMARY KEY (path, size, mtime_ns)
+               )"""
+        )
+        self.db.commit()
+
+    def seen(self, path, size, mtime_ns):
+        row = self.db.execute(
+            "SELECT 1 FROM processed WHERE path=? AND size=? AND mtime_ns=?",
+            (path, size, mtime_ns),
+        ).fetchone()
+        return row is not None
+
+    def mark(self, path, size, mtime_ns, status):
+        self.db.execute(
+            "INSERT OR REPLACE INTO processed VALUES (?,?,?,?,?)",
+            (path, size, mtime_ns, status, dt.datetime.now().isoformat(timespec="seconds")),
+        )
+        self.db.commit()
+
+
+# ---------------------------------------------------------------- probe -----
+def is_decodable_audio_codec(codec_name):
+    """False for APAC / none / unknown — codecs ffmpeg often cannot decode."""
+    c = (codec_name or "").lower().strip()
+    return c not in UNDECODEABLE_AUDIO_CODECS
+
+
+def _audio_codec_rank(codec_name):
+    """Lower is better. Prefer AAC / PCM over exotic but still-decodable codecs."""
+    c = (codec_name or "").lower()
+    if c == "aac":
+        return 0
+    if c.startswith("pcm"):
+        return 1
+    if c in ("mp3", "opus", "flac", "alac", "vorbis", "wma", "mp2"):
+        return 2
+    return 3
+
+
+def pick_decodable_audio_stream(streams):
+    """
+    From ffprobe streams, pick the first audio stream ffmpeg can decode.
+    Skips codec_name apac/none/unknown (iPhone spatial default). Prefers aac/pcm.
+    Returns {"index": int, "codec": str} or None.
+    """
+    candidates = []
+    for s in streams or []:
+        if s.get("codec_type") != "audio":
+            continue
+        codec = s.get("codec_name") or ""
+        if not is_decodable_audio_codec(codec):
+            continue
+        idx = s.get("index")
+        if idx is None:
+            continue
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            continue
+        candidates.append((_audio_codec_rank(codec), idx, codec.lower()))
+    if not candidates:
+        return None
+    candidates.sort()
+    _, idx, codec = candidates[0]
+    return {"index": idx, "codec": codec}
+
+
+def probe(path):
+    ffprobe = find_tool("ffprobe")
+    info = {
+        "duration": None,
+        "created": None,
+        "has_audio": None,
+        "audio_stream": None,  # {"index", "codec"} or None
+    }
+    if not ffprobe:
+        raise RuntimeError("ffprobe not found. Run setup.sh (brew install ffmpeg).")
+    # Full stream list (index + codec_name) so we can skip undecodable APAC defaults.
+    r = subprocess.run(
+        [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path],
+        capture_output=True, text=True, timeout=120,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("ffprobe failed: " + r.stderr.strip()[:300])
+    data = json.loads(r.stdout or "{}")
+    fmt = data.get("format", {})
+    try:
+        info["duration"] = float(fmt.get("duration"))
+    except (TypeError, ValueError):
+        pass
+    streams = data.get("streams", [])
+    info["has_audio"] = any(s.get("codec_type") == "audio" for s in streams)
+    info["audio_stream"] = pick_decodable_audio_stream(streams)
+    created = (fmt.get("tags") or {}).get("creation_time")
+    if not created:
+        for s in streams:
+            created = (s.get("tags") or {}).get("creation_time")
+            if created:
+                break
+    if created:
+        try:
+            # ffprobe gives UTC like 2026-11-03T05:12:44.000000Z -> local time
+            t = dt.datetime.fromisoformat(created.replace("Z", "+00:00"))
+            if t.tzinfo:
+                t = t.astimezone()
+            info["created"] = t.strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            info["created"] = created
+    if not info["created"]:
+        info["created"] = dt.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M") + " (file date)"
+    return info
+
+
+def extract_audio_wav(path, audio_stream, out_wav):
+    """
+    Extract one decodable audio stream to 16 kHz mono WAV for Whisper.
+    Uses explicit -map 0:<index> so APAC defaults are never selected.
+    """
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found. Run setup.sh (brew install ffmpeg).")
+    idx = audio_stream["index"]
+    r = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", path,
+         "-map", f"0:{idx}", "-vn", "-sn", "-dn",
+         "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", out_wav],
+        capture_output=True, text=True, timeout=600,
+    )
+    if r.returncode != 0 or not os.path.exists(out_wav) or os.path.getsize(out_wav) == 0:
+        detail = (r.stderr or "").strip()[:300]
+        raise RuntimeError(f"ffmpeg audio extract (stream {idx}) failed: {detail}")
+    return out_wav
+
+
+# ----------------------------------------------------------- transcribe -----
+def transcribe(path, audio_stream):
+    """
+    Transcribe using a decodable audio stream.
+    audio_stream: {"index", "codec"} from pick_decodable_audio_stream, or None.
+    """
+    if not audio_stream:
+        return {"text": "", "language": None, "note": "no decodable audio"}
+    import mlx_whisper  # lazy: only needed for real runs
+    kwargs = {"path_or_hf_repo": WHISPER_MODEL, "verbose": None}
+    if WHISPER_LANGUAGE:
+        kwargs["language"] = WHISPER_LANGUAGE
+    with tempfile.TemporaryDirectory(prefix="vidx_aud_") as tmp:
+        wav = os.path.join(tmp, "audio.wav")
+        try:
+            extract_audio_wav(path, audio_stream, wav)
+        except RuntimeError as e:
+            log.warning("    %s", e)
+            return {"text": "", "language": None, "note": "no decodable audio"}
+        log.info("    audio stream 0:%s (%s) -> wav for whisper",
+                 audio_stream["index"], audio_stream.get("codec") or "?")
+        res = mlx_whisper.transcribe(wav, **kwargs)
+    segments = res.get("segments") or []
+    # Drop segments Whisper itself thinks are silence / no speech (common hallucinations)
+    kept = []
+    for s in segments:
+        nsp = s.get("no_speech_prob")
+        lp = s.get("avg_logprob")
+        if nsp is not None and lp is not None and nsp > 0.6 and lp < -1.0:
+            continue
+        txt = (s.get("text") or "").strip()
+        if txt:
+            kept.append(txt)
+    text = " ".join(kept).strip() if segments else (res.get("text") or "").strip()
+    return {"text": text, "language": res.get("language"), "note": "" if text else "no speech detected"}
+
+
+# --------------------------------------------------------------- frames -----
+def extract_frames(path, duration, tmpdir, count=FRAME_COUNT):
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found. Run setup.sh (brew install ffmpeg).")
+    frames = []
+    if duration and duration > 0:
+        times = [duration * (i + 0.5) / count for i in range(count)]
+    else:
+        times = [0.0]
+    for i, t in enumerate(times):
+        out = os.path.join(tmpdir, f"frame_{i:02d}.jpg")
+        # -an / -map 0:v:0: ignore APAC audio + mebx data; video only.
+        r = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-ss", f"{t:.2f}", "-i", path,
+             "-an", "-sn", "-dn", "-map", "0:v:0",
+             "-frames:v", "1", "-vf", f"scale={FRAME_WIDTH}:-2", "-q:v", "4", "-y", out],
+            capture_output=True, text=True, timeout=180,
+        )
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            frames.append((t, out))
+        else:
+            log.warning("    frame at %ss failed: %s", round(t, 1), r.stderr.strip()[:200])
+    return frames
+
+
+# --------------------------------------------------------------- ollama -----
+class OllamaError(RuntimeError):
+    pass
+
+
+def ollama_up(timeout=5):
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def ensure_ollama(wait_sec=20):
+    """If Ollama isn't on localhost:11434, try to start it (app first, then `ollama serve`)."""
+    global _OLLAMA_PROC
+    if ollama_up():
+        return True
+    log.info("Ollama isn't reachable at %s; trying to start it.", OLLAMA_URL)
+
+    def _wait_up(seconds):
+        for _ in range(max(1, seconds)):
+            time.sleep(1)
+            if ollama_up():
+                return True
+        return ollama_up()
+
+    # Prefer the macOS app when present (leaves the menu-bar app running; we don't kill it).
+    app = "/Applications/Ollama.app"
+    if sys.platform == "darwin" and os.path.isdir(app):
+        log.info("Opening Ollama.app…")
+        try:
+            subprocess.run(["open", "-a", "Ollama"], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning("open -a Ollama failed: %s", e)
+        if _wait_up(wait_sec):
+            return True
+
+    exe = find_tool("ollama") or (
+        "/Applications/Ollama.app/Contents/Resources/ollama"
+        if os.path.exists("/Applications/Ollama.app/Contents/Resources/ollama") else None
+    )
+    if not exe:
+        log.warning("No ollama binary found.")
+        return False
+    log.info("Starting 'ollama serve' in the background…")
+    try:
+        _OLLAMA_PROC = subprocess.Popen(
+            [exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError as e:
+        log.warning("Could not start ollama serve: %s", e)
+        return False
+    return _wait_up(wait_sec)
+
+
+def stop_started_ollama():
+    """Only stops a server *this process* started via `ollama serve` — not Ollama.app."""
+    if _OLLAMA_PROC is not None and _OLLAMA_PROC.poll() is None:
+        log.info("Stopping the Ollama server this run started.")
+        _OLLAMA_PROC.terminate()
+        try:
+            _OLLAMA_PROC.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _OLLAMA_PROC.kill()
+
+
+_OLLAMA_PROC = None
+
+
+def ollama_generate(model, prompt, images=None, timeout=300):
+    body = {"model": model, "prompt": prompt, "stream": False,
+            "options": {"temperature": 0.2}}
+    if images:
+        body["images"] = images
+    req = urllib.request.Request(
+        OLLAMA_URL + "/api/generate",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise OllamaError(f"Ollama HTTP {e.code}: {detail}")
+    except Exception as e:
+        raise OllamaError(f"Ollama request failed: {e}")
+    return (data.get("response") or "").strip()
+
+
+def one_line(s, limit=200):
+    s = re.sub(r"\s+", " ", s or "").strip().strip('"')
+    return s[:limit]
+
+
+def describe_frames(frames):
+    notes = []
+    prompt = (
+        "Describe what is happening in this image in ONE short line (under 15 words). "
+        "Mention people, actions, and the place. Do not guess names. "
+        "Reply with only that line."
+    )
+    for t, fp in frames:
+        with open(fp, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        note = one_line(ollama_generate(VISION_MODEL, prompt, images=[b64]))
+        notes.append({"time": round(t, 1), "note": note})
+    return notes
+
+
+def summarize(frame_notes, transcript, filename):
+    model = TEXT_MODEL or VISION_MODEL
+    notes = "\n".join(f"- {n['note']}" for n in frame_notes) or "(none)"
+    tr = (transcript or "")[:3000] or "(no speech)"
+    prompt = (
+        "You are cataloging a family vlog clip so the creator can find ideas for reels and long videos.\n"
+        f"Filename: {filename}\n"
+        f"Notes on still frames from the clip:\n{notes}\n\n"
+        f"Transcript of the audio (may be Korean, English, or both):\n{tr}\n\n"
+        "Write a summary of 1-2 sentences in English of what happens in the clip, "
+        "then 3-5 short lowercase tags. Do not invent anything not supported by the notes or transcript.\n"
+        'Reply ONLY with JSON like: {"summary": "...", "tags": ["tag1", "tag2", "tag3"]}'
+    )
+    raw = ollama_generate(model, prompt)
+    summary, tags = "", []
+    m = re.search(r"\{.*\}", raw, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            summary = one_line(str(obj.get("summary", "")), 600)
+            tags = [one_line(str(t), 40).lower() for t in (obj.get("tags") or []) if str(t).strip()][:5]
+        except json.JSONDecodeError:
+            pass
+    if not summary:
+        summary = one_line(raw, 600)
+    return summary, tags
+
+
+# --------------------------------------------------------------- output -----
+def md_escape(s):
+    return (s or "").replace("\r", "")
+
+
+def append_outputs(output_dir, rec):
+    jsonl = os.path.join(output_dir, "video_index.jsonl")
+    md = os.path.join(output_dir, "video_index.md")
+    with open(jsonl, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    new_md = not os.path.exists(md)
+    lines = []
+    if new_md:
+        lines.append("# Video index\n")
+        lines.append("Auto-generated by index_videos.py. Newest entries are added at the bottom.\n")
+    title = rec["filename"]
+    if rec.get("reindexed"):
+        title += " (updated)"
+    lines.append(f"\n## {title}\n")
+    lines.append(f"- **Path:** {rec['path']}")
+    lines.append(f"- **Recorded:** {rec.get('created') or '?'}")
+    lines.append(f"- **Duration:** {fmt_duration(rec.get('duration'))}")
+    if rec.get("summary"):
+        lines.append(f"- **Summary:** {md_escape(rec['summary'])}")
+    if rec.get("tags"):
+        lines.append(f"- **Tags:** {', '.join(rec['tags'])}")
+    if rec.get("frame_notes"):
+        lines.append("- **Frame notes:**")
+        for n in rec["frame_notes"]:
+            lines.append(f"  - {fmt_duration(n['time'])}: {md_escape(n['note'])}")
+    elif rec.get("vision") == "skipped":
+        lines.append("- **Frame notes:** (skipped)")
+    tr = rec.get("transcript") or ""
+    lang = f" ({rec['language']})" if rec.get("language") and tr else ""
+    lines.append(f"- **Transcript{lang}:** {md_escape(tr) if tr else '(no speech)'}")
+    if rec.get("warnings"):
+        lines.append(f"- **Warnings:** {'; '.join(rec['warnings'])}")
+    lines.append("")
+    with open(md, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ----------------------------------------------------------------- main -----
+def process_clip(path, st, args, previously_indexed):
+    warnings = []
+    info = probe(path)
+    log.info("    duration %s, recorded %s", fmt_duration(info["duration"]), info["created"])
+
+    tr = {"text": "", "language": None, "note": ""}
+    if args.skip_transcribe:
+        tr["note"] = "transcription skipped"
+    else:
+        # Prefer AAC (etc.) over undecodable APAC default; warning only if none work.
+        tr = transcribe(path, info.get("audio_stream"))
+        log.info("    transcript: %s", (tr["text"][:80] + "...") if len(tr["text"]) > 80 else (tr["text"] or "(no speech)"))
+    if tr.get("note"):
+        warnings.append(tr["note"])
+
+    frame_notes = []
+    vision = "skipped"
+    summary, tags = "", []
+    if not args.skip_vision:
+        vision = "done"
+        with tempfile.TemporaryDirectory(prefix="vidx_") as tmp:
+            frames = extract_frames(path, info["duration"], tmp)
+            if not frames:
+                warnings.append("no frames extracted")
+            frame_notes = describe_frames(frames)
+            for n in frame_notes:
+                log.info("    %ss: %s", n["time"], n["note"])
+        if not args.no_summary:
+            try:
+                summary, tags = summarize(frame_notes, tr["text"], os.path.basename(path))
+            except OllamaError as e:
+                warnings.append(f"summary failed: {e}")
+
+    return {
+        "filename": os.path.basename(path),
+        "path": path,
+        "size": st.st_size,
+        "mtime": dt.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+        "created": info["created"],
+        "duration": info["duration"],
+        "summary": summary,
+        "tags": tags,
+        "frame_notes": frame_notes,
+        "transcript": tr["text"],
+        "language": tr.get("language"),
+        "vision": vision,
+        "warnings": warnings,
+        "reindexed": previously_indexed,
+        "indexed_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _fmt_elapsed(sec):
+    sec = max(0, int(round(sec)))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def _now_iso():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _append_log_line(output_dir, msg):
+    print(msg, flush=True)
+    if not os.path.isdir(output_dir):
+        return
+    try:
+        with open(os.path.join(output_dir, "indexer.log"), "a", encoding="utf-8") as f:
+            f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} INFO {msg}\n")
+    except OSError:
+        pass
+
+
+def on_ac_power():
+    """True if plugged in (AC Power). Non-mac / pmset missing → treat as AC (don't block)."""
+    if sys.platform != "darwin":
+        return True
+    pmset = find_tool("pmset") or "pmset"
+    try:
+        r = subprocess.run([pmset, "-g", "batt"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    out = (r.stdout or "") + (r.stderr or "")
+    if "AC Power" in out:
+        return True
+    if "Battery Power" in out:
+        return False
+    return True
+
+
+def mac_notify(title, message):
+    if sys.platform != "darwin":
+        return
+    # AppleScript strings: escape backslashes and quotes
+    def esc(s):
+        return (s or "").replace("\\", "\\\\").replace('"', '\\"')
+    script = f'display notification "{esc(message)}" with title "{esc(title)}"'
+    try:
+        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def write_status(output_dir, **fields):
+    """Write status.txt + status.json. Merges with previous last_finished_at when not provided."""
+    if not output_dir:
+        return
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError:
+        return
+    prev = {}
+    jp = os.path.join(output_dir, STATUS_JSON)
+    if os.path.exists(jp):
+        try:
+            with open(jp, encoding="utf-8") as f:
+                prev = json.load(f) or {}
+        except (OSError, json.JSONDecodeError):
+            prev = {}
+    data = {
+        "state": fields.get("state", prev.get("state", "idle")),
+        "current_clip": fields.get("current_clip"),
+        "progress": fields.get("progress"),  # "3/50" or None
+        "index": fields.get("index"),
+        "total": fields.get("total"),
+        "started_at": fields.get("started_at", prev.get("started_at")),
+        "last_finished_at": fields.get("last_finished_at", prev.get("last_finished_at")),
+        "updated_at": _now_iso(),
+        "pid": fields.get("pid", os.getpid() if fields.get("state") == "running" else None),
+        "reason": fields.get("reason"),
+        "processed_this_run": fields.get("processed_this_run"),
+        "failed_this_run": fields.get("failed_this_run"),
+        "remaining": fields.get("remaining"),
+        "folder": fields.get("folder", prev.get("folder")),
+    }
+    # Clear transient fields when idle/skipped
+    if data["state"] in ("idle", "skipped"):
+        if "current_clip" not in fields:
+            data["current_clip"] = None
+        if "progress" not in fields:
+            data["progress"] = None
+        if data["state"] == "skipped" and fields.get("pid") is None:
+            data["pid"] = None
+        if data["state"] == "idle":
+            data["pid"] = None
+    try:
+        with open(jp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        lines = [
+            f"state: {data['state']}",
+            f"updated_at: {data['updated_at']}",
+        ]
+        if data.get("started_at"):
+            lines.append(f"started_at: {data['started_at']}")
+        if data.get("last_finished_at"):
+            lines.append(f"last_finished_at: {data['last_finished_at']}")
+        if data.get("current_clip"):
+            lines.append(f"current_clip: {data['current_clip']}")
+        if data.get("progress"):
+            lines.append(f"progress: {data['progress']}")
+        if data.get("processed_this_run") is not None:
+            lines.append(f"processed_this_run: {data['processed_this_run']}")
+        if data.get("failed_this_run") is not None:
+            lines.append(f"failed_this_run: {data['failed_this_run']}")
+        if data.get("remaining") is not None:
+            lines.append(f"remaining: {data['remaining']}")
+        if data.get("reason"):
+            lines.append(f"reason: {data['reason']}")
+        if data.get("pid"):
+            lines.append(f"pid: {data['pid']}")
+        if data.get("folder"):
+            lines.append(f"folder: {data['folder']}")
+        with open(os.path.join(output_dir, STATUS_TXT), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def indexer_pids():
+    """PIDs of other/running index_videos.py processes (best-effort)."""
+    try:
+        r = subprocess.run(
+            ["pgrep", "-f", "index_videos.py"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    pids = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+def print_status(output_dir):
+    output_dir = os.path.expanduser(output_dir)
+    jp = os.path.join(output_dir, STATUS_JSON)
+    tp = os.path.join(output_dir, STATUS_TXT)
+    print(f"status_dir: {output_dir}")
+    if os.path.exists(tp):
+        print("--- status.txt ---")
+        try:
+            with open(tp, encoding="utf-8") as f:
+                print(f.read().rstrip())
+        except OSError as e:
+            print(f"(could not read status.txt: {e})")
+    elif os.path.exists(jp):
+        print("--- status.json ---")
+        try:
+            with open(jp, encoding="utf-8") as f:
+                print(f.read().rstrip())
+        except OSError as e:
+            print(f"(could not read status.json: {e})")
+    else:
+        print("No status file yet (indexer has not run).")
+    pids = indexer_pids()
+    me = os.getpid()
+    others = [p for p in pids if p != me]
+    if others:
+        print(f"process: running (pid {', '.join(str(p) for p in others)})")
+    else:
+        print("process: not running (no index_videos.py in pgrep)")
+    return 0
+
+
+def main():
+    global VIDEO_DIR, OUTPUT_DIR, VISION_MODEL, TEXT_MODEL, FRAME_COUNT, WHISPER_MODEL
+
+    t0 = time.time()
+    ap = argparse.ArgumentParser(description="Index video clips locally (transcribe + describe frames).")
+    ap.add_argument("folder", nargs="?", help="Folder of clips (overrides VIDEO_DIR)")
+    ap.add_argument("--output", help=f"Output folder (default {OUTPUT_DIR})")
+    ap.add_argument("--limit", type=int,
+                    help=f"Only process the first N new clips this run "
+                         f"(nightly default via install_nightly.sh: {DEFAULT_BATCH_LIMIT}). "
+                         "Omit for no cap on a manual run.")
+    ap.add_argument("--dry-run", action="store_true", help="List new/skipped clips, change nothing")
+    ap.add_argument("--skip-vision", action="store_true", help="Transcribe only; don't use Ollama")
+    ap.add_argument("--skip-transcribe", action="store_true", help="Don't transcribe; frames/vision only")
+    ap.add_argument("--no-summary", action="store_true", help="Skip the Ollama summary/tags call")
+    ap.add_argument("--vision-model", help=f"Ollama vision model (default {VISION_MODEL})")
+    ap.add_argument("--whisper-model", help=f"Whisper model (default {WHISPER_MODEL})")
+    ap.add_argument("--frames", type=int, help=f"Frames per clip (default {FRAME_COUNT})")
+    ap.add_argument("--force", action="store_true", help="Re-process clips even if already indexed")
+    ap.add_argument("--allow-battery", action="store_true",
+                    help="Run even when on battery power (default: skip unless on AC Power)")
+    ap.add_argument("--notify", action="store_true",
+                    help="Show a macOS notification at start and end (used by the nightly job)")
+    ap.add_argument("--status", action="store_true",
+                    help="Print status.txt/json and whether the indexer process is running, then exit")
+    args = ap.parse_args()
+
+    OUTPUT_DIR = os.path.expanduser(args.output or os.environ.get("OUTPUT_DIR") or OUTPUT_DIR)
+    if args.status:
+        return print_status(OUTPUT_DIR)
+
+    if args.vision_model:
+        VISION_MODEL = args.vision_model
+    if args.whisper_model:
+        WHISPER_MODEL = args.whisper_model
+    if args.frames:
+        FRAME_COUNT = max(1, args.frames)
+
+    folder = args.folder or os.environ.get("VIDEO_DIR") or VIDEO_DIR
+    if not folder:
+        ap.error("No clip folder given. Pass it as an argument or set VIDEO_DIR.")
+    folder = os.path.abspath(os.path.expanduser(folder))
+
+    # Battery guard (manual and nightly). Override with --allow-battery.
+    if not args.dry_run and not args.allow_battery and not on_ac_power():
+        msg = ("On battery power — skipping this run (plug in, or pass --allow-battery). "
+               "Nothing written.")
+        _append_log_line(OUTPUT_DIR, msg)
+        write_status(OUTPUT_DIR, state="skipped", reason="battery", folder=folder,
+                     last_finished_at=_now_iso())
+        if args.notify:
+            mac_notify("Video indexer", "Skipped: on battery")
+        return 0
+
+    if not os.path.isdir(folder):
+        # External SSD unplugged / not mounted: skip cleanly so nightly launchd isn't an error.
+        msg = (f"Clip folder not found (is the external drive mounted?): {folder}. "
+               "Skipping this run — nothing written.")
+        _append_log_line(OUTPUT_DIR, msg)
+        write_status(OUTPUT_DIR, state="skipped", reason="folder_missing", folder=folder,
+                     last_finished_at=_now_iso())
+        if args.notify:
+            mac_notify("Video indexer", "Skipped: clips drive not mounted")
+        return 0
+
+    db_path = os.path.join(OUTPUT_DIR, "processed.sqlite")
+    if not args.dry_run:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+    handlers = [logging.StreamHandler(sys.stdout)]
+    if not args.dry_run:
+        handlers.append(logging.FileHandler(os.path.join(OUTPUT_DIR, "indexer.log"), encoding="utf-8"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S", handlers=handlers)
+
+    # one run at a time (e.g. nightly job + manual run)
+    if not args.dry_run:
+        lock_f = open(os.path.join(OUTPUT_DIR, ".indexer.lock"), "w")
+        try:
+            fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log.warning("Another indexer run is in progress; exiting.")
+            return 0
+
+    log.info("Scanning %s", folder)
+    videos = find_videos(folder, OUTPUT_DIR)
+    seen = set()
+    known_paths = set()
+    if os.path.exists(db_path):
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            for p, size, mt in con.execute("SELECT path, size, mtime_ns FROM processed"):
+                seen.add((p, size, mt))
+                known_paths.add(p)
+        except sqlite3.Error:
+            pass
+        con.close()
+    plog = None if args.dry_run else ProcessedLog(db_path)
+
+    todo_all, skipped, recent = [], 0, 0
+    now = time.time()
+    for p in videos:
+        try:
+            st = os.stat(p)
+        except OSError as e:
+            log.warning("Can't stat %s: %s", p, e)
+            continue
+        if not args.force and (p, st.st_size, st.st_mtime_ns) in seen:
+            skipped += 1
+            continue
+        if now - st.st_mtime < MIN_FILE_AGE_SEC:
+            recent += 1
+            log.info("  waiting (modified <%ss ago, maybe still copying): %s", MIN_FILE_AGE_SEC, p)
+            continue
+        todo_all.append((p, st))
+
+    new_total = len(todo_all)
+    log.info("Found %d videos: %d already indexed, %d recently modified, %d new",
+             len(videos), skipped, recent, new_total)
+    if args.limit is not None:
+        todo = todo_all[: max(0, args.limit)]
+        log.info("Batch limit %d -> processing %d of %d new (rest wait for next run)",
+                 args.limit, len(todo), new_total)
+    else:
+        todo = todo_all
+
+    if args.dry_run:
+        for p, st in todo:
+            tag = " (changed, will re-index)" if p in known_paths else ""
+            print(f"  NEW  {p}  [{st.st_size / 1e6:.1f} MB]{tag}")
+        remaining_after = max(0, new_total - len(todo))
+        print(f"Dry run: {len(todo)} clip(s) would be processed this run; "
+              f"{remaining_after} would remain. Nothing written.")
+        return 0
+
+    started_at = _now_iso()
+    batch_n = len(todo)
+
+    if not todo:
+        elapsed = _fmt_elapsed(time.time() - t0)
+        log.info("--- run summary ---")
+        log.info("processed_this_run=0 remaining=0 elapsed=%s", elapsed)
+        log.info("Nothing new to do.")
+        write_status(OUTPUT_DIR, state="idle", folder=folder, started_at=started_at,
+                     last_finished_at=_now_iso(), processed_this_run=0, failed_this_run=0,
+                     remaining=0, reason="nothing_new")
+        if args.notify:
+            mac_notify("Video indexer", "Nothing new to index")
+        return 0
+
+    if not args.skip_vision and not ensure_ollama(wait_sec=20):
+        log.warning(
+            "Ollama still not reachable at %s after start attempts — "
+            "falling back to skip-vision for this run (transcribe only).",
+            OLLAMA_URL,
+        )
+        args.skip_vision = True
+
+    write_status(OUTPUT_DIR, state="running", folder=folder, started_at=started_at,
+                 index=0, total=batch_n, progress=f"0/{batch_n}", pid=os.getpid())
+    if args.notify:
+        mac_notify("Video indexer", f"Starting batch of {batch_n} clip(s)")
+
+    ok, failed = 0, 0
+    for i, (p, st) in enumerate(todo, 1):
+        log.info("[%d/%d] %s", i, len(todo), p)
+        write_status(OUTPUT_DIR, state="running", folder=folder, started_at=started_at,
+                     current_clip=p, index=i, total=batch_n, progress=f"{i}/{batch_n}",
+                     processed_this_run=ok, failed_this_run=failed,
+                     remaining=max(0, new_total - ok), pid=os.getpid())
+        try:
+            rec = process_clip(p, st, args, previously_indexed=p in known_paths)
+            append_outputs(OUTPUT_DIR, rec)
+            # Only successful clips are recorded — failures stay unmarked and retry next run.
+            plog.mark(p, st.st_size, st.st_mtime_ns, "ok")
+            ok += 1
+        except KeyboardInterrupt:
+            log.warning("Interrupted. Progress so far is saved; re-run to continue.")
+            stop_started_ollama()
+            remaining = max(0, new_total - ok)
+            elapsed = _fmt_elapsed(time.time() - t0)
+            log.info("--- run summary ---")
+            log.info("processed_this_run=%d failed=%d remaining≈%d elapsed=%s",
+                     ok, failed, remaining, elapsed)
+            write_status(OUTPUT_DIR, state="idle", folder=folder, started_at=started_at,
+                         last_finished_at=_now_iso(), processed_this_run=ok,
+                         failed_this_run=failed, remaining=remaining, reason="interrupted")
+            if args.notify:
+                mac_notify("Video indexer",
+                           f"Interrupted: {ok} done, ~{remaining} left")
+            return 130
+        except Exception as e:
+            failed += 1
+            log.error("    FAILED %s: %s (will retry next run)", p, e)
+
+    stop_started_ollama()
+    # Remaining = new clips not successfully indexed this run (batch leftover + failures).
+    remaining = max(0, new_total - ok)
+    elapsed = _fmt_elapsed(time.time() - t0)
+    log.info("--- run summary ---")
+    log.info("processed_this_run=%d failed=%d remaining=%d elapsed=%s",
+             ok, failed, remaining, elapsed)
+    log.info("skipped_already=%d recent=%d output=%s", skipped, recent, OUTPUT_DIR)
+    log.info("index_md=%s", os.path.join(OUTPUT_DIR, "video_index.md"))
+    if failed:
+        log.info("next: re-run to retry failures; use --dry-run to list remaining")
+    elif remaining:
+        log.info("next: re-run (or wait for nightly) to continue the backlog")
+    write_status(OUTPUT_DIR, state="idle", folder=folder, started_at=started_at,
+                 last_finished_at=_now_iso(), processed_this_run=ok, failed_this_run=failed,
+                 remaining=remaining, progress=f"{ok}/{batch_n}")
+    if args.notify:
+        mac_notify("Video indexer",
+                   f"Done: {ok} indexed, {failed} failed, {remaining} remaining ({elapsed})")
+    return 1 if failed and not ok else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
