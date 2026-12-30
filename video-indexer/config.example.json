@@ -1,0 +1,17 @@
+{
+  "video_dir": "",
+  "output_dir": "",
+  "mirror_dir": "",
+  "notification_title": "Video indexer",
+  "content_description": "a video clip",
+  "whisper_language": null,
+  "whisper_model": "mlx-community/whisper-large-v3-turbo",
+  "vision_model": "gemma3:4b",
+  "text_model": "",
+  "ollama_url": "http://localhost:11434",
+  "frame_count": 5,
+  "nightly_limit": 50,
+  "nightly_hour": 2,
+  "launchd_label": "org.local.videoindexer",
+  "legacy_launchd_labels": []
+}

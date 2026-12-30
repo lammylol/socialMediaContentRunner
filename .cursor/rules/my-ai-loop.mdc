@@ -1,11 +1,11 @@
 ---
-description: Follow my-ai loop conventions for agent/research work in this repo
+description: Optional my-ai loop conventions for agent/research work in this repo
 alwaysApply: true
 ---
 
 # my-ai loop conventions
 
-Optional reference workspace: https://github.com/lammylol/my-ai
+Optional reference: https://github.com/lammylol/my-ai. This project should remain usable by anyone who clones it.
 
 When doing agent or research work here (improving the indexer, drafting content plans from the index, investigating failures):
 
@@ -13,4 +13,4 @@ When doing agent or research work here (improving the indexer, drafting content 
 2. For non-trivial changes, use the five-part prompt in [loop-prompt.md](https://github.com/lammylol/my-ai/blob/main/scripts/loop/prompts/loop-prompt.md): goal, scope/non-goals, evals, loop budget (max 2 fix retries), commit policy.
 3. Verify before claiming done: dry-run / `--limit`, `python3 -m py_compile`, and a quick read of outputs. See [loop-engineering.md](https://github.com/lammylol/my-ai/blob/main/docs/loop-engineering.md) and [review-before-finishing.md](https://github.com/lammylol/my-ai/blob/main/.ai/workflows/review-before-finishing.md).
 4. Do not modify the my-ai repository from this checkout.
-5. Never commit personal video data: `video-index/`, `*.sqlite`, `venv/`, `__pycache__/`, frames, or transcripts.
+5. Run `python3 scripts/privacy_check.py` before committing. Never commit personal video data or machine-local paths: `video-index/`, `*.sqlite`, `venv/`, `__pycache__/`, frames, transcripts, or `config.local.json`.

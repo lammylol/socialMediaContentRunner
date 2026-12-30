@@ -6,7 +6,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="$(python3 "$HERE/local_settings.py" output)" || exit 1
 VENV="$OUT_DIR/venv"
-VISION_MODEL="${VISION_MODEL:-gemma3:4b}"
+VISION_MODEL="$(python3 "$HERE/local_settings.py" vision)" || exit 1
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '    !! %s\n' "$*"; }
@@ -113,11 +113,20 @@ mkdir -p "$OUT_DIR"
 chmod +x "$HERE/index_videos.py" 2>/dev/null || true
 echo "    $OUT_DIR"
 
+# Enable local privacy checks without overriding existing user hooks.
+REPO_ROOT="$(cd "$HERE/.." && pwd)"
+if [ -f "$REPO_ROOT/scripts/install-hooks.sh" ]; then
+  if ! command -v gitleaks >/dev/null 2>&1; then
+    brew install gitleaks || warn "Could not install Gitleaks. Install it before committing changes."
+  fi
+  bash "$REPO_ROOT/scripts/install-hooks.sh" || warn "Privacy hooks were not installed; see README.md."
+fi
+
 say "Setup done."
 cat <<EOF
 
 Next, test on a few clips (replace the path with your clips folder).
-Dry-run first, then a small --limit pass (my-ai-style budget), then full:
+Dry-run first, then a small --limit pass, then full:
 
   "$PY" "$HERE/index_videos.py" "/path/to/clips" --dry-run
   "$PY" "$HERE/index_videos.py" "/path/to/clips" --limit 5

@@ -2,9 +2,9 @@
 
 Local tooling for indexing video content. This repo holds free, on-device helpers that turn clips into searchable metadata (transcripts, frame notes, summaries) so a stronger LLM can pick clips for reels and long videos.
 
-## Related workspace: my-ai
+## Optional reference workspace: my-ai
 
-Agent and research work should follow the loop conventions in **[lammylol/my-ai](https://github.com/lammylol/my-ai)**. Do not modify that repo from here; read it and apply its rules.
+Agent and research work may optionally refer to the loop conventions in **[my-ai](https://github.com/lammylol/my-ai)**. Do not modify that repo from here; read it and apply its rules.
 
 | Topic | Link |
 | --- | --- |
@@ -17,11 +17,11 @@ Agent and research work should follow the loop conventions in **[lammylol/my-ai]
 
 **Practical mapping for this repo**
 
-1. **State tracking** — Prefer durable files over chat. The indexer uses `processed.sqlite` plus `video_index.md` / `video_index.jsonl` under `~/Documents/SocialMedia/video-index/` (gitignored).
+1. **State tracking** — Prefer durable files over chat. The indexer uses `processed.sqlite` plus `video_index.md` / `video_index.jsonl` under `the configured output directory (default ~/Movies/video-index/)` (gitignored).
 2. **Iteration / loop budget** — Smoke with `--dry-run`, then `--limit 5` before a full run. Cap fix-up retries (my-ai Stop hook: 2).
 3. **Verification** — Confirm syntax (`python3 -m py_compile video-indexer/index_videos.py`), dry-run counts, and that new entries appear in the index before claiming success.
 4. **Output format** — Keep human-readable Markdown and machine-readable JSONL; don't invent clip content that the notes/transcript don't support.
-5. **Stop rules** — Secrets and personal video data stay out of git. Don't force-push. Don't commit `video-index/`, `*.sqlite`, `venv/`, or frames. Report failures instead of looping forever.
+5. **Stop rules** — Secrets and personal video data stay out of git. Don't force-push. Don't commit `video-index/`, `*.sqlite`, `venv/`, `config.local.json`, or frames. Report failures instead of looping forever.
 
 ## Layout
 
@@ -33,6 +33,7 @@ README.md          setup and run instructions
 
 ## Safety
 
-- Never commit transcripts, frame dumps, SQLite logs, or clip files.
-- Family details and secrets belong outside this repo (my-ai `context/` / `notes/`), not in this repo.
-- Placeholders stay placeholders until he fills them in.
+- Never commit transcripts, frame dumps, SQLite logs, clip files, or `config.local.json` (machine-local paths).
+- This project must remain reusable for anyone who clones it. Keep personal settings in gitignored local configuration, and keep private notes outside this repository.
+- Run `python3 scripts/privacy_check.py` before committing or pushing. Do not bypass the privacy hooks.
+- Placeholders stay placeholders until filled in locally.
