@@ -18,7 +18,9 @@ A plan describes videos (reels or long cuts) as ordered clip lists. The timeline
    python3 video-indexer/make_timelines.py --plan plans/my-project.local.yaml --all
    ```
 
-See the main [README](../README.md#resolve-timelines) for Resolve import steps and limits.
+See the main [README](../README.md#resolve-timelines) for Resolve import steps, and [Saving and using timelines](../README.md#saving-and-using-timelines) for where files go, segment backfill, trim tips, and Resolve Free import.
+
+**Trim tip:** a `moment` hint keeps just the matching spoken bit (plus handles) — good for reels/shorts. For long cuts, omit `moment` (or set explicit `in`/`out`) so each clip can use more of its length within `target_length`.
 
 ## Format (version 1)
 
