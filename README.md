@@ -237,7 +237,7 @@ Each video has a title, `type` (`reel` / `long`), `aspect` (`9:16` / `16:9`), op
 
 ### 2. Prefer timed whisper segments
 
-New index runs store `segments` (`start` / `end` / `text`) beside the plain `transcript`. For clips indexed before that, backfill without redoing vision:
+New index runs store `segments` (`start` / `end` / `text`) beside the plain `transcript`. Older indexes can backfill once — see [Saving and using timelines](#saving-and-using-timelines).
 
 ```bash
 "$PY" video-indexer/index_videos.py --backfill-segments
@@ -253,27 +253,53 @@ New index runs store `segments` (`start` / `end` / `text`) beside the plain `tra
 
 Useful flags: `--dry-run`, `--bin` (symlink folder of sources), `--preview` (low-res ffmpeg MP4), `--translate ko` (optional Korean SRT via local Ollama; off by default), `--timelines-dir`, `--index`.
 
-Output (default `~/Movies/video-timelines/<slug>/`):
-
-| File | Purpose |
-| --- | --- |
-| `<slug>.fcpxml` | Timeline for Resolve |
-| `<slug>.en.srt` | English subtitles timed to the timeline |
-| `<slug>.ko.srt` | Korean subtitles when planned or `--translate ko` |
-| `<slug>.meta.json` | Trim methods + warnings |
-| `media/` | Optional source symlinks (`--bin`) |
-| `preview.mp4` | Optional rough check render (`--preview`) |
-
 YAML plans need PyYAML (`pip install pyyaml`; `setup.sh` installs it). JSON plans work with the standard library only.
 
 ### 4. Import in DaVinci Resolve Free
 
-1. Open Resolve and create or open a project.
-2. **File → Import → Timeline…** (macOS: ⌘⇧I). Pick the `.fcpxml`.
-3. In the Load XML dialog, keep **Automatically set project settings** and **Automatically import source clips into media pool** enabled.
-4. Click OK. The timeline appears in the Media Pool / Edit page.
+See [Saving and using timelines](#saving-and-using-timelines) for the short import checklist (timeline + SRT + relink).
 
-**Relink if clips are red:** select them in the Media Pool → right-click → **Clip Operations → Relink Selected Clips…** → choose the folder that holds the footage. Paths in the FCPXML are absolute `file://` URLs from the machine that generated the file.
+### Saving and using timelines
+
+Practical notes for anyone who clones the repo. Keep personal paths only in gitignored `config.local.json`.
+
+**1. Where timelines are saved**
+
+Default output is `~/Movies/video-timelines`. Override with `timelines_dir` in `video-indexer/config.local.json`, or pass `--timelines-dir` for one run:
+
+```json
+{
+  "timelines_dir": "~/Videos/timelines"
+}
+```
+
+```bash
+# one-liner after copying config.example.json → config.local.json
+python3 -c 'import json,pathlib; p=pathlib.Path("video-indexer/config.local.json"); d=json.loads(p.read_text()) if p.exists() else {}; d["timelines_dir"]="~/Videos/timelines"; p.write_text(json.dumps(d, indent=2)+"\n")'
+```
+
+Layout per video: `<timelines_dir>/<slug>/` with `<slug>.fcpxml`, `<slug>.en.srt`, optional `<slug>.ko.srt`, and `<slug>.meta.json` (plus optional `media/` / `preview.mp4`). Moving an existing output folder is fine; media paths inside the FCPXML are absolute, so if the drive/folder of the source clips changed, relink in Resolve (timeline files themselves do not need rewriting).
+
+**2. One-time segment backfill**
+
+Indexes made before timed segments existed: run `--backfill-segments` (new clips get segments automatically on normal index runs). The updated index is written only at the **end** of the run — on a large library, batch with `--limit N` (each batch saves; the next skips clips that already have segments). On macOS, `caffeinate -i` keeps the machine awake during long batches:
+
+```bash
+caffeinate -i "$PY" video-indexer/index_videos.py --backfill-segments --limit 50
+```
+
+**3. How trimming picks ranges**
+
+- Explicit `in` / `out` on a clip always win.
+- A `moment` hint keeps the matching spoken segment (plus handles). That suits reels/shorts; for long videos it is usually too tight — omit `moment` (or set explicit in/out) so whole clips stay within `target_length` (budget split evenly across clips that need it).
+- Frame notes are **5 evenly spaced** snapshots per clip and are the fallback when there is no speech (or no segments yet).
+
+**4. Using the outputs in Resolve Free**
+
+1. **File → Import → Timeline…** (macOS: ⌘⇧I) → pick the `.fcpxml`.
+2. Keep **Automatically set project settings** and **Automatically import source clips into media pool**, then OK.
+3. Import captions with **File → Import → Subtitle** (or drag `.en.srt` / `.ko.srt` onto a subtitle track). Plan-level `captions` are spread evenly across the timeline — nudge/resync in Resolve if the pacing looks off.
+4. If clips are red (drive unplugged or moved): Media Pool → select → right-click → **Clip Operations → Relink Selected Clips…** → choose the folder that holds the footage.
 
 ### Limits and caveats
 
