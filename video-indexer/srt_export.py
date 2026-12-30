@@ -50,6 +50,38 @@ def cues_to_srt(cues: Iterable[dict]) -> str:
     return "\n".join(blocks) + ("\n" if blocks else "")
 
 
+def parse_srt(text: str) -> list[dict]:
+    """Parse a SubRip (.srt) string into [{start, end, text}, ...]."""
+    cues: list[dict] = []
+    blocks = re.split(r"\n\s*\n", (text or "").strip())
+    for block in blocks:
+        lines = [ln.rstrip() for ln in block.splitlines() if ln.strip() != ""]
+        if len(lines) < 2:
+            continue
+        # Optional numeric index on the first line.
+        if re.fullmatch(r"\d+", lines[0].strip()) and len(lines) >= 3:
+            timing = lines[1]
+            body = lines[2:]
+        else:
+            timing = lines[0]
+            body = lines[1:]
+        m = re.match(
+            r"(\d{2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{1,3})",
+            timing.strip(),
+        )
+        if not m:
+            continue
+        body_text = "\n".join(body).strip()
+        if not body_text:
+            continue
+        cues.append({
+            "start": parse_srt_timestamp(m.group(1)),
+            "end": parse_srt_timestamp(m.group(2)),
+            "text": body_text,
+        })
+    return cues
+
+
 def split_caption_paragraphs(text: str) -> list[str]:
     parts = [p.strip() for p in re.split(r"\n\s*\n", text or "") if p.strip()]
     if parts:

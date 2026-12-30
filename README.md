@@ -70,6 +70,8 @@ Priority is: command-line arguments, then environment variables, then `video-ind
 | `whisper_language` | Transcription language code, such as `en` | Automatic detection |
 | `whisper_model`, `vision_model`, `text_model` | Local transcription and description models | Defaults in the example file |
 | `ollama_url` | Ollama server address | Local Ollama server |
+| `rvm_dir` | Local RobustVideoMatting clone (for `tools/cutout.sh`) | `~/RobustVideoMatting` (or `RVM_DIR`) |
+| `whisper_bin` | Path to the `mlx_whisper` executable (for `tools/subtitle_final.sh`) | Indexer venv, `~/whisper-env`, or `PATH` (or `WHISPER_BIN`) |
 | `frame_count` | Number of frames to describe per clip | 5 |
 | `nightly_limit`, `nightly_hour` | Nightly batch size and hour (0–23) | 50 clips at 2:00 AM |
 | `launchd_label` | Name of the macOS scheduled job | `org.local.videoindexer` |
@@ -319,6 +321,51 @@ Resolve matches FCPXML media by path **and** by source timecode / frame rate. Th
 - Subtitles are sidecars (`.srt`), not burned into the FCPXML. Cue times use the same frame-quantized timeline offsets as the FCPXML. Attach them in Resolve if you want them on the timeline.
 - Apple’s public FCPXML DTD URL was not available for automated validation here; tests check well-formed XML, rational times, clip order, offsets, probed 29.97 DF fixtures, and media-rep-only src.
 
+## Helper tools
+
+Small Mac workflows that sit beside the indexer. They keep the proven command sequences intact and take paths from env / `video-indexer/config.local.json` instead of hard-coded personal folders. Third-party code and weights stay outside this repo — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### When to use which
+
+| Tool | Use when |
+| --- | --- |
+| `tools/cutout.sh` | You need a **voice-over person cutout** (transparent ProRes) to overlay on another background in Resolve. |
+| `tools/subtitle_final.sh` | The edit is **already exported**. Hand trims in Resolve invalidate pre-generated timeline `.srt` files, so transcribe the finished movie for matching timing. |
+
+### Person cutout (`cutout.sh`)
+
+Uses an external [RobustVideoMatting](https://github.com/PeterL1n/RobustVideoMatting) install (GPL-3.0 — you clone/download it; this repo does not vendor it).
+
+```bash
+# One-time: clone RVM, create its venv, install deps, download official weights
+bash tools/setup_rvm.sh
+# optional: export RVM_DIR=~/RobustVideoMatting   # or set rvm_dir in config.local.json
+
+bash tools/cutout.sh "/path/to/clip.MP4"
+# non-Apple Silicon / no MPS:  bash tools/cutout.sh "/path/to/clip.MP4" --device cpu
+```
+
+Writes `<name>_cutout.mov` next to the clip (ProRes 4444 with alpha). In DaVinci Resolve: import the `.mov` and put it on a **video track above** the background.
+
+Requires `ffmpeg` / `ffprobe` on `PATH`.
+
+### Final-export subtitles (`subtitle_final.sh`)
+
+```bash
+# Optional dedicated venv (if the indexer venv does not already have mlx-whisper):
+python3 -m venv ~/whisper-env
+~/whisper-env/bin/pip install mlx-whisper
+
+bash tools/subtitle_final.sh "/path/to/final.mov"
+# options: --model M  --width 16  --lines 1  --ko
+```
+
+Defaults match the proven workflow: `mlx-community/whisper-small.en-mlx`, word timestamps on, max line width 16, one line. Writes `<name>.srt` beside the video. With `--ko`, also writes `<name>.ko.srt` by translating each cue through the local Ollama helper (same timings).
+
+Resolution order for `mlx_whisper`: `WHISPER_BIN` → `whisper_bin` in config → indexer venv (`python_path.txt` / `output_dir/venv`) → `~/whisper-env/bin/mlx_whisper` → `PATH`.
+
+In Resolve: **File → Import → Subtitle**, then drag onto a subtitle track.
+
 ## Tests
 
 ```bash
@@ -328,6 +375,7 @@ python3 video-indexer/test_mirror.py
 python3 video-indexer/test_index_md.py
 python3 video-indexer/test_local_settings.py
 python3 video-indexer/test_timelines.py
+python3 tools/test_helpers.py
 python3 scripts/test_privacy_check.py
 python3 scripts/privacy_check.py
 ```
