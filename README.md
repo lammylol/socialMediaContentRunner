@@ -1,12 +1,84 @@
 # socialMediaContentRunner
 
-Local, free tooling for video creators. It reads clips on a Mac and writes searchable metadata (transcripts, frame notes, summaries, tags) so a stronger LLM can help pick footage for reels and long videos. Nothing is uploaded.
+Free, local tools that turn video clips into searchable metadata: transcripts, frame notes, summaries, and tags. Use that index yourself or give it to an LLM to help choose footage. The indexer runs on your Mac and does not upload your clips.
 
-The first tool lives in [`video-indexer/`](video-indexer/).
+## Getting started
 
-Agent / research work should follow the loop conventions in **[my-ai](https://github.com/lammylol/my-ai)** (state tracking, iteration limits, verification, output format, stop rules). See [AGENTS.md](AGENTS.md) for the links.
+Requires an Apple Silicon Mac.
+
+1. Clone the repository and enter its directory:
+
+   ```bash
+   git clone https://github.com/lammylol/socialMediaContentRunner.git
+   cd socialMediaContentRunner
+   ```
+
+2. Set up the indexer. This can take a while the first time because it downloads local models. Setup also enables the privacy hooks.
+
+   ```bash
+   bash video-indexer/setup.sh
+   ```
+
+3. Optionally save your own settings:
+
+   ```bash
+   cp video-indexer/config.example.json video-indexer/config.local.json
+   ```
+
+   Edit the copied file and fill in your paths: `video_dir` for clips, `output_dir` for the index, and `mirror_dir` for an existing shared folder. Leave a path empty to use its default or skip that feature.
+
+4. Check the results on a few clips:
+
+   ```bash
+   PY="$(cat "$(python3 video-indexer/local_settings.py output)/python_path.txt")"
+   "$PY" video-indexer/index_videos.py "/path/to/clips" --dry-run
+   "$PY" video-indexer/index_videos.py "/path/to/clips" --limit 5
+   ```
+
+5. Optionally schedule a nightly run:
+
+   ```bash
+   bash video-indexer/install_nightly.sh "/path/to/clips"
+   ```
+
+## Keep it private
+
+This repository is intended to be reusable by anyone who clones it. Keep personal settings only in gitignored local files such as `video-indexer/config.local.json`. Do not commit emails, names, personal paths, cloud-storage links or identifiers, credentials, videos, transcripts, or generated indexes. Keep `video-indexer/config.example.json` limited to generic values.
+
+- **GitHub Actions:** the [Privacy and tests workflow](.github/workflows/privacy.yml) runs on every push and pull request. It checks current files and the full history, including commit messages and author emails.
+- **Local hooks:** run `bash scripts/install-hooks.sh` once per clone (`setup.sh` also tries to enable them). The hooks check staged files, commit messages, and commits before pushing. They require [Gitleaks](https://github.com/gitleaks/gitleaks): install it with `brew install gitleaks`. Alternatively, run `bash scripts/install-gitleaks.sh ~/.local/bin` and put that directory on your PATH. If Gitleaks is missing, the checks fail rather than skip secret detection.
+- **Manual check:** run `python3 scripts/privacy_check.py` for both current files and history, or add `--tree`, `--staged`, or `--history`. The output shows where a problem is without printing the private value.
+- **Additional private terms:** optionally create a gitignored `privacy.local.json` in the repository root containing a JSON list of names or phrases to block locally, for example `["My private project"]`. This file is never uploaded, so GitHub Actions will not know those additional terms.
+- **Git identity:** use your GitHub noreply email for commits (`git config user.email`).
+
+The checks detect email addresses, Google Drive and Docs links and identifiers, absolute home and external-drive paths, cloud-storage paths, API keys and tokens, and private output files. Use relative paths, `~/...`, or `/path/to/...` in documentation and tests.
+
+These checks cannot recognize every kind of personal information, so review your changes before committing. GitHub Actions runs only after code has been pushed. Repository owners should also enable secret scanning and push protection and make the privacy check required for the default branch. If something private is pushed, revoke any exposed credentials first; a later commit does not remove it from history.
+
+## Local configuration
+
+Priority is: command-line arguments, then environment variables, then `video-indexer/config.local.json`, then built-in defaults. Set `VIDEO_INDEX_CONFIG` to use a configuration file stored elsewhere.
+
+| Setting | Meaning | When empty or omitted |
+| --- | --- | --- |
+| `video_dir` | Folder containing clips | Pass a folder on the command line |
+| `output_dir` | Where to store the index, logs, and processing history | `~/Movies/video-index` |
+| `mirror_dir` | Existing folder to receive copies of the index | Mirroring disabled |
+| `notification_title` | Title of macOS notifications | Video indexer |
+| `content_description` | Phrase describing the clip in the summary prompt | a video clip |
+| `whisper_language` | Transcription language code, such as `en` | Automatic detection |
+| `whisper_model`, `vision_model`, `text_model` | Local transcription and description models | Defaults in the example file |
+| `ollama_url` | Ollama server address | Local Ollama server |
+| `frame_count` | Number of frames to describe per clip | 5 |
+| `nightly_limit`, `nightly_hour` | Nightly batch size and hour (0–23) | 50 clips at 2:00 AM |
+| `launchd_label` | Name of the macOS scheduled job | `org.local.videoindexer` |
+| `legacy_launchd_labels` | Additional old scheduled-job names to remove | Detect previous jobs automatically |
+
+Existing installations: if the previous default output folder, `~/Documents/SocialMedia/video-index`, already contains an index, it continues to be used unless you configure another output folder. Installing or uninstalling the nightly job removes previous indexer jobs automatically, including those installed under an older name. If you customized `launchd_label`, keep that setting until you uninstall the job.
 
 ---
+
+An optional reference for agent and research work is the [my-ai](https://github.com/lammylol/my-ai) workflow guide. You don't need it to run this project.
 
 ## Video indexer
 
@@ -19,11 +91,11 @@ cd video-indexer
 bash setup.sh
 ```
 
-Installs ffmpeg / Ollama if needed, pulls `gemma3:4b`, ensures `mlx-whisper`, and creates `~/Documents/SocialMedia/video-index/`. Safe to re-run. Python path is saved in that folder's `python_path.txt`.
+Installs ffmpeg / Ollama if needed, pulls `gemma3:4b`, ensures `mlx-whisper`, and creates `~/Movies/video-index/`. Safe to re-run. Python path is saved in that folder's `python_path.txt`.
 
 ### Run it manually
 
-Use the Python from setup if it printed a venv path (or `$(cat ~/Documents/SocialMedia/video-index/python_path.txt)`).
+Use the Python from setup if it printed a venv path (or `$(cat ~/Movies/video-index/python_path.txt)`).
 
 ```bash
 # Smoke: list what would run
@@ -42,7 +114,7 @@ Trigger the installed nightly job right now:
 launchctl kickstart -k gui/$(id -u)/org.local.videoindexer
 ```
 
-Useful flags: `--skip-vision`, `--allow-battery`, `--vision-model qwen2.5vl:7b`, `--force`, `--status`.
+Useful flags: `--skip-vision`, `--allow-battery`, `--vision-model qwen2.5vl:7b`, `--force`, `--status`, `--sync-only`, `--no-mirror`, `--mirror-dir`.
 
 ### Auto-run every night
 
@@ -52,15 +124,15 @@ One command (drive must be plugged in so the path resolves):
 bash video-indexer/install_nightly.sh "/path/to/clips"
 ```
 
-Optional: `--limit 50` (default), `--hour 2` (2:00 AM). Idempotent — re-running updates and reloads the job.
+Optional: `--limit 50` (default), `--hour 2` (2:00 AM), `--mirror-dir DIR`, `--no-mirror`. Idempotent — re-running updates and reloads the job.
 
 ```bash
 bash video-indexer/uninstall_nightly.sh
 ```
 
-### External SSD
+### External drive
 
-Clips often live under `system-mounted external drives`. In Terminal, drag the clips folder from Finder onto the window to paste the path.
+On macOS, external drives are mounted in the system volumes directory. In Terminal, drag the clips folder from Finder onto the window to paste the path.
 
 - The drive must be **plugged in** when the job runs. If it isn't mounted, the indexer logs a clear skip and exits 0 (no error, no partial state) so that night is simply skipped.
 - If macOS blocks reads, grant **Terminal** (and/or Python) **Full Disk Access** and/or **Removable Volumes** under System Settings → Privacy & Security.
@@ -83,22 +155,48 @@ Keep the Mac **plugged in**, lid open (or use Amphetamine / similar to stay awak
 python3 video-indexer/index_videos.py --status
 ```
 
-Shows `status.txt` / `status.json` under `~/Documents/SocialMedia/video-index/` (state, current clip, X of Y, started / last finished) and whether `index_videos.py` is in `pgrep`. Nightly runs (`--notify`) also post a macOS notification at start and end with counts.
+Shows `status.txt` / `status.json` under `~/Movies/video-index/` (state, current clip, X of Y, started / last finished) and whether `index_videos.py` is in `pgrep`. Nightly runs (`--notify`) also post a macOS notification at start and end with counts.
 
 ```bash
-tail -f ~/Documents/SocialMedia/video-index/indexer.log
-tail -f ~/Documents/SocialMedia/video-index/launchd.log
+tail -f ~/Movies/video-index/indexer.log
+tail -f ~/Movies/video-index/launchd.log
 ```
 
 In Activity Monitor, look for a `python` process running `index_videos.py`.
 
+### Share the latest index
+
+After each run, the indexer can mirror `video_index.md`, `video_index.jsonl`, and `status.txt` into a folder you choose (often a Google Drive for desktop folder). Files are overwritten **in place** so share links stay valid. `processed.sqlite` and frames are never mirrored.
+
+There is **no personal default path in the repo**. Configure one of:
+
+1. Copy the example and edit it (gitignored — never commit):
+
+```bash
+cp video-indexer/config.example.json video-indexer/config.local.json
+# set "mirror_dir" to your real share folder path
+```
+
+2. Or pass `--mirror-dir "/path/to/share/folder"` / set `VIDEO_INDEX_MIRROR_DIR`.
+3. Or `--no-mirror` to disable.
+
+If nothing is configured, mirroring is skipped with a log line.
+
+One-off sync (no indexing):
+
+```bash
+python3 video-indexer/index_videos.py --sync-only
+```
+
+Keep the mirrored folder restricted to the people who need it. The Mac must be on (and online) for the local copy + sync.
+
 ### Where output goes
 
-`~/Documents/SocialMedia/video-index/` (gitignored — do not commit):
+`~/Movies/video-index/` (gitignored — do not commit):
 
 | File | Purpose |
 | --- | --- |
-| `video_index.md` | Readable index (search, or paste into Grok for reel ideas) |
+| `video_index.md` | Readable index (search, or paste into an LLM for reel ideas) |
 | `video_index.jsonl` | One clip per line, for scripts |
 | `processed.sqlite` | Already-done log |
 | `status.txt` / `status.json` | Live / last-run status |
@@ -107,16 +205,26 @@ In Activity Monitor, look for a `python` process running `index_videos.py`.
 ### Reset the log
 
 ```bash
-rm ~/Documents/SocialMedia/video-index/processed.sqlite
+rm ~/Movies/video-index/processed.sqlite
 # Optional — clear the written index too:
-# rm ~/Documents/SocialMedia/video-index/video_index.md \
-#    ~/Documents/SocialMedia/video-index/video_index.jsonl
+# rm ~/Movies/video-index/video_index.md \
+#    ~/Movies/video-index/video_index.jsonl
 ```
 
 ### Before you run
 
-- **iCloud / Google Drive online-only clips:** download first (right-click → Download Now), or the script can't read them.
+- **Cloud online-only clips:** download first (right-click → Download Now), or the script can't read them.
 - Edited clips (size/mtime change) are re-indexed as "(updated)".
 - Files modified in the last minute are skipped (still copying).
 - If Ollama isn't up, the indexer tries `open -a Ollama` (then `ollama serve`), waits ~20s, and falls back to transcribe-only if it still can't connect.
 - **iPhone spatial audio (APAC):** newer iPhone `.mov` files often put undecodable APAC as the default audio stream, with AAC stereo beside it. The indexer maps the first decodable audio stream for Whisper; if none exist it warns `no decodable audio` and still indexes frames/vision.
+
+## Tests
+
+```bash
+python3 video-indexer/test_audio_stream.py
+python3 video-indexer/test_mirror.py
+python3 video-indexer/test_local_settings.py
+python3 scripts/test_privacy_check.py
+python3 scripts/privacy_check.py
+```

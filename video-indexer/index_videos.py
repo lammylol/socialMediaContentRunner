@@ -4,7 +4,7 @@ Local video indexer for any collection of video clips.
 
 Walks a folder of clips, and for each NEW clip:
   1. reads duration + creation date (ffprobe)
-  2. transcribes the audio (mlx_whisper, local, Korean/English auto-detect)
+  2. transcribes the audio (mlx_whisper, local, automatic language detection)
   3. grabs a few small frames (ffmpeg) and asks a local Ollama vision model
      for a one-line note on each
   4. asks Ollama for a 1-2 sentence summary + tags
@@ -14,7 +14,7 @@ the clip in processed.sqlite so it is skipped next time (unless it changed).
 Everything runs on your Mac. Nothing is uploaded anywhere.
 Only the Python standard library is needed, plus mlx_whisper (for transcription).
 
-Agent / research usage (aligned with lammylol/my-ai loop conventions):
+Agent / research usage (aligned with my-ai loop conventions — see AGENTS.md):
   - State: processed.sqlite + video_index.{md,jsonl} under OUTPUT_DIR
   - Budget: --dry-run first, then --limit N for a smoke pass, then full run
   - Verify: check the new MD/JSONL entries before claiming success
@@ -45,12 +45,6 @@ import urllib.request
 VIDEO_DIR = ""
 
 OUTPUT_DIR = os.path.expanduser("~/Movies/video-index")
-_previous_output = os.path.expanduser("~/Documents/SocialMedia/video-index")
-if os.path.isdir(_previous_output) and any(
-    os.path.exists(os.path.join(_previous_output, n))
-    for n in ("processed.sqlite", "python_path.txt", "video_index.jsonl")
-):
-    OUTPUT_DIR = _previous_output
 
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 VISION_MODEL = "gemma3:4b"          # or "qwen2.5vl:7b" (needs more RAM)
@@ -59,7 +53,7 @@ OLLAMA_URL = "http://localhost:11434"
 
 FRAME_COUNT = 5                     # frames per clip (4-6 is a good range)
 FRAME_WIDTH = 512                   # pixels
-WHISPER_LANGUAGE = None             # None = auto-detect (Korean/English). Or "ko" / "en".
+WHISPER_LANGUAGE = None             # None = auto-detect. Or a language code such as "en".
 MIN_FILE_AGE_SEC = 60               # skip files modified in the last minute (still copying)
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
 DEFAULT_BATCH_LIMIT = 50            # nightly install uses this; omit --limit for uncapped manual runs
@@ -67,6 +61,10 @@ STATUS_TXT = "status.txt"
 STATUS_JSON = "status.json"
 # Codecs ffmpeg commonly cannot decode (e.g. iPhone APAC spatial as default audio).
 UNDECODEABLE_AUDIO_CODECS = frozenset({"", "apac", "none", "unknown"})
+# Optional share mirror: set via --mirror-dir, VIDEO_INDEX_MIRROR_DIR, or config.local.json
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_CONFIG_NAME = "config.local.json"
+MIRROR_FILENAMES = ("video_index.md", "video_index.jsonl", "status.txt")
 # -----------------------------------------------------------------------------
 
 log = logging.getLogger("video-indexer")
@@ -436,10 +434,10 @@ def summarize(frame_notes, transcript, filename):
     notes = "\n".join(f"- {n['note']}" for n in frame_notes) or "(none)"
     tr = (transcript or "")[:3000] or "(no speech)"
     prompt = (
-        "You are cataloging a family vlog clip so the creator can find ideas for reels and long videos.\n"
+        f"You are cataloging {CONTENT_DESCRIPTION} so the creator can find ideas for reels and long videos.\n"
         f"Filename: {filename}\n"
         f"Notes on still frames from the clip:\n{notes}\n\n"
-        f"Transcript of the audio (may be Korean, English, or both):\n{tr}\n\n"
+        f"Transcript of the audio:\n{tr}\n\n"
         "Write a summary of 1-2 sentences in English of what happens in the clip, "
         "then 3-5 short lowercase tags. Do not invent anything not supported by the notes or transcript.\n"
         'Reply ONLY with JSON like: {"summary": "...", "tags": ["tag1", "tag2", "tag3"]}'
@@ -735,10 +733,207 @@ def print_status(output_dir):
     return 0
 
 
+# --------------------------------------------------------------- mirror -----
+def local_config_path():
+    override = (os.environ.get("VIDEO_INDEX_CONFIG") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(SCRIPT_DIR, LOCAL_CONFIG_NAME)
+
+
+def load_local_config(path=None):
+    """Load gitignored config.local.json if present. Returns dict (possibly empty)."""
+    path = path or local_config_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError) as e:
+        log.warning("Could not read local config %s: %s", path, e)
+        return {}
+
+
+def resolve_mirror_dir(no_mirror=False, mirror_dir=None, config=None):
+    """
+    Resolve share-mirror path, or None to skip.
+    Order: --no-mirror / VIDEO_INDEX_NO_MIRROR → --mirror-dir → VIDEO_INDEX_MIRROR_DIR
+    → config.local.json["mirror_dir"] → None (skip).
+    """
+    if no_mirror:
+        return None
+    env_off = (os.environ.get("VIDEO_INDEX_NO_MIRROR") or "").strip().lower()
+    if env_off in ("1", "true", "yes"):
+        return None
+    raw = mirror_dir or os.environ.get("VIDEO_INDEX_MIRROR_DIR")
+    if not raw:
+        cfg = config if config is not None else load_local_config()
+        raw = (cfg.get("mirror_dir") or "").strip() or None
+    if not raw:
+        return None
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def mirror_file_content_changed(src, dst):
+    """True if dst is missing or bytes differ from src."""
+    if not os.path.isfile(src):
+        return False
+    if not os.path.isfile(dst):
+        return True
+    try:
+        if os.path.getsize(src) != os.path.getsize(dst):
+            return True
+        with open(src, "rb") as a, open(dst, "rb") as b:
+            while True:
+                ca, cb = a.read(65536), b.read(65536)
+                if ca != cb:
+                    return True
+                if not ca:
+                    return False
+    except OSError:
+        return True
+
+
+def inplace_overwrite_file(src, dst):
+    """
+    Overwrite dst IN PLACE so cloud sync (e.g. Google Drive) keeps the same file ID.
+    Stages bytes in a non-synced temp file, then opens the existing path with 'wb'.
+    """
+    dstdir = os.path.dirname(dst) or "."
+    if not os.path.isdir(dstdir):
+        raise FileNotFoundError(f"Mirror folder does not exist: {dstdir}")
+    fd, tmp_path = tempfile.mkstemp(prefix="vidx_mirror_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as tmp, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if os.path.exists(dst):
+            with open(tmp_path, "rb") as inp, open(dst, "wb") as out:
+                shutil.copyfileobj(inp, out)
+                out.flush()
+                os.fsync(out.fileno())
+        else:
+            shutil.copyfile(tmp_path, dst)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _mirror_log(output_dir, msg):
+    if log.handlers or logging.getLogger().handlers:
+        log.info("%s", msg)
+    else:
+        _append_log_line(output_dir, msg)
+
+
+def mirror_index_files(output_dir, mirror_dir):
+    """
+    Copy video_index.md / .jsonl / status.txt into mirror_dir.
+    In-place overwrite; only when content changed. Never copies sqlite/frames/logs.
+    Mirror folder must already exist.
+    """
+    if not mirror_dir:
+        return "disabled"
+    output_dir = os.path.expanduser(output_dir)
+    mirror_dir = os.path.abspath(os.path.expanduser(mirror_dir))
+    if not os.path.isdir(mirror_dir):
+        _mirror_log(
+            output_dir,
+            f"Mirror folder not found ({mirror_dir}) — skipping "
+            "(create it, or fix mirror_dir in config.local.json / --mirror-dir)",
+        )
+        return "skipped_missing"
+    copied = []
+    for name in MIRROR_FILENAMES:
+        src = os.path.join(output_dir, name)
+        dst = os.path.join(mirror_dir, name)
+        if not mirror_file_content_changed(src, dst):
+            continue
+        try:
+            inplace_overwrite_file(src, dst)
+            copied.append(name)
+        except OSError as e:
+            _mirror_log(output_dir, f"Mirror copy failed for {name}: {e}")
+    if copied:
+        _mirror_log(output_dir, f"Mirrored to {mirror_dir}: {', '.join(copied)}")
+        return "copied:" + ",".join(copied)
+    _mirror_log(output_dir, f"Mirror up to date at {mirror_dir} (no content changed)")
+    return "unchanged"
+
+
+def maybe_mirror(args, output_dir):
+    if getattr(args, "dry_run", False):
+        return "dry_run"
+    if getattr(args, "no_mirror", False):
+        return "disabled"
+    mirror_dir = resolve_mirror_dir(
+        no_mirror=False,
+        mirror_dir=getattr(args, "mirror_dir", None),
+    )
+    if mirror_dir is None:
+        _mirror_log(
+            output_dir,
+            "No mirror configured — skipping "
+            "(set --mirror-dir, VIDEO_INDEX_MIRROR_DIR, or video-indexer/config.local.json)",
+        )
+        return "skipped_unconfigured"
+    return mirror_index_files(output_dir, mirror_dir)
+
+
+
+CONTENT_DESCRIPTION = "a video clip"
+NOTIFICATION_TITLE = "Video indexer"
+
+
+def apply_local_config(config):
+    global OUTPUT_DIR, WHISPER_LANGUAGE, FRAME_COUNT
+    mapping = {
+        "video_dir": "VIDEO_DIR",
+        "vision_model": "VISION_MODEL",
+        "text_model": "TEXT_MODEL",
+        "whisper_model": "WHISPER_MODEL",
+        "ollama_url": "OLLAMA_URL",
+        "content_description": "CONTENT_DESCRIPTION",
+        "notification_title": "NOTIFICATION_TITLE",
+    }
+    for key in list(mapping) + ["output_dir", "mirror_dir"]:
+        value = config.get(key)
+        if value is not None and not isinstance(value, str):
+            raise SystemExit("Local config field '{}' must be a string.".format(key))
+    for key, name in mapping.items():
+        value = config.get(key)
+        if value:
+            globals()[name] = value
+    language = config.get("whisper_language")
+    if language is not None:
+        if not isinstance(language, str):
+            raise SystemExit("Local config field 'whisper_language' must be a string or null.")
+        WHISPER_LANGUAGE = language or None
+    frames = config.get("frame_count")
+    if frames is not None:
+        if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
+            raise SystemExit("Local config field 'frame_count' must be a positive integer.")
+        FRAME_COUNT = frames
+    if config.get("output_dir"):
+        OUTPUT_DIR = os.path.abspath(os.path.expanduser(config["output_dir"]))
+    else:
+        previous = os.path.expanduser("~/Documents/SocialMedia/video-index")
+        if os.path.isdir(previous) and any(
+            os.path.exists(os.path.join(previous, n))
+            for n in ("processed.sqlite", "python_path.txt", "video_index.jsonl")
+        ):
+            OUTPUT_DIR = previous
+
+
 def main():
     global VIDEO_DIR, OUTPUT_DIR, VISION_MODEL, TEXT_MODEL, FRAME_COUNT, WHISPER_MODEL
 
     t0 = time.time()
+    apply_local_config(load_local_config())
     ap = argparse.ArgumentParser(description="Index video clips locally (transcribe + describe frames).")
     ap.add_argument("folder", nargs="?", help="Folder of clips (overrides VIDEO_DIR)")
     ap.add_argument("--output", help=f"Output folder (default {OUTPUT_DIR})")
@@ -760,11 +955,35 @@ def main():
                     help="Show a macOS notification at start and end (used by the nightly job)")
     ap.add_argument("--status", action="store_true",
                     help="Print status.txt/json and whether the indexer process is running, then exit")
+    ap.add_argument("--mirror-dir",
+                    help="Copy index md/jsonl + status.txt here after each run "
+                         "(or set VIDEO_INDEX_MIRROR_DIR / config.local.json)")
+    ap.add_argument("--no-mirror", action="store_true",
+                    help="Do not mirror the index after the run")
+    ap.add_argument("--sync-only", action="store_true",
+                    help="Only mirror video_index.md/jsonl + status.txt, then exit")
     args = ap.parse_args()
 
     OUTPUT_DIR = os.path.expanduser(args.output or os.environ.get("OUTPUT_DIR") or OUTPUT_DIR)
     if args.status:
         return print_status(OUTPUT_DIR)
+
+    if args.sync_only:
+        handlers = [logging.StreamHandler(sys.stdout)]
+        if os.path.isdir(OUTPUT_DIR):
+            try:
+                handlers.append(logging.FileHandler(os.path.join(OUTPUT_DIR, "indexer.log"),
+                                                    encoding="utf-8"))
+            except OSError:
+                pass
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                            datefmt="%Y-%m-%d %H:%M:%S", handlers=handlers)
+        if args.no_mirror:
+            log.info("Mirror disabled (--no-mirror)")
+            return 0
+        result = maybe_mirror(args, OUTPUT_DIR)
+        log.info("sync-only done (%s)", result)
+        return 0
 
     if args.vision_model:
         VISION_MODEL = args.vision_model
@@ -775,7 +994,7 @@ def main():
 
     folder = args.folder or os.environ.get("VIDEO_DIR") or VIDEO_DIR
     if not folder:
-        ap.error("No clip folder given. Pass it as an argument or set VIDEO_DIR.")
+        ap.error("No clip folder given. Pass it as an argument, set VIDEO_DIR, or set video_dir in config.local.json.")
     folder = os.path.abspath(os.path.expanduser(folder))
 
     # Battery guard (manual and nightly). Override with --allow-battery.
@@ -786,18 +1005,20 @@ def main():
         write_status(OUTPUT_DIR, state="skipped", reason="battery", folder=folder,
                      last_finished_at=_now_iso())
         if args.notify:
-            mac_notify("Video indexer", "Skipped: on battery")
+            mac_notify(NOTIFICATION_TITLE, "Skipped: on battery")
+        maybe_mirror(args, OUTPUT_DIR)
         return 0
 
     if not os.path.isdir(folder):
-        # External SSD unplugged / not mounted: skip cleanly so nightly launchd isn't an error.
+        # External drive unplugged / not mounted: skip cleanly so nightly launchd isn't an error.
         msg = (f"Clip folder not found (is the external drive mounted?): {folder}. "
                "Skipping this run — nothing written.")
         _append_log_line(OUTPUT_DIR, msg)
         write_status(OUTPUT_DIR, state="skipped", reason="folder_missing", folder=folder,
                      last_finished_at=_now_iso())
         if args.notify:
-            mac_notify("Video indexer", "Skipped: clips drive not mounted")
+            mac_notify(NOTIFICATION_TITLE, "Skipped: clips drive not mounted")
+        maybe_mirror(args, OUTPUT_DIR)
         return 0
 
     db_path = os.path.join(OUTPUT_DIR, "processed.sqlite")
@@ -881,7 +1102,8 @@ def main():
                      last_finished_at=_now_iso(), processed_this_run=0, failed_this_run=0,
                      remaining=0, reason="nothing_new")
         if args.notify:
-            mac_notify("Video indexer", "Nothing new to index")
+            mac_notify(NOTIFICATION_TITLE, "Nothing new to index")
+        maybe_mirror(args, OUTPUT_DIR)
         return 0
 
     if not args.skip_vision and not ensure_ollama(wait_sec=20):
@@ -895,7 +1117,7 @@ def main():
     write_status(OUTPUT_DIR, state="running", folder=folder, started_at=started_at,
                  index=0, total=batch_n, progress=f"0/{batch_n}", pid=os.getpid())
     if args.notify:
-        mac_notify("Video indexer", f"Starting batch of {batch_n} clip(s)")
+        mac_notify(NOTIFICATION_TITLE, f"Starting batch of {batch_n} clip(s)")
 
     ok, failed = 0, 0
     for i, (p, st) in enumerate(todo, 1):
@@ -922,8 +1144,9 @@ def main():
                          last_finished_at=_now_iso(), processed_this_run=ok,
                          failed_this_run=failed, remaining=remaining, reason="interrupted")
             if args.notify:
-                mac_notify("Video indexer",
+                mac_notify(NOTIFICATION_TITLE,
                            f"Interrupted: {ok} done, ~{remaining} left")
+            maybe_mirror(args, OUTPUT_DIR)
             return 130
         except Exception as e:
             failed += 1
@@ -946,8 +1169,9 @@ def main():
                  last_finished_at=_now_iso(), processed_this_run=ok, failed_this_run=failed,
                  remaining=remaining, progress=f"{ok}/{batch_n}")
     if args.notify:
-        mac_notify("Video indexer",
+        mac_notify(NOTIFICATION_TITLE,
                    f"Done: {ok} indexed, {failed} failed, {remaining} remaining ({elapsed})")
+    maybe_mirror(args, OUTPUT_DIR)
     return 1 if failed and not ok else 0
 
 
